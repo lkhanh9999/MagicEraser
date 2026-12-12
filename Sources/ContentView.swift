@@ -12,6 +12,7 @@ private enum MaskEditType {
 struct ContentView: View {
     @State private var selectedItem: PhotosPickerItem?
     @State private var originalImage: UIImage?
+    @State private var isSourcePNG: Bool = false
     @State private var imageHistory: [UIImage] = []
     @State private var historyIndex: Int = -1
     @State private var currentImageToken: UUID = UUID()
@@ -335,9 +336,13 @@ struct ContentView: View {
                     return
                 }
 
+                let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47]
+                let detectedPNG = data.count >= 4 && Array(data.prefix(4)) == pngMagic
+
                 await objectDetector.invalidateCache()
                 await MainActor.run {
                     originalImage = uiImage
+                    isSourcePNG = detectedPNG
                     imageHistory = [uiImage]
                     historyIndex = 0
                     currentImageToken = UUID()
@@ -497,12 +502,14 @@ struct ContentView: View {
                 return
             }
 
-            let heicData = makeHEICData(from: image, quality: 0.90)
+            let exportData: Data? = isSourcePNG
+                ? makePNGData(from: image)
+                : makeHEICData(from: image, quality: 0.95)
 
             PHPhotoLibrary.shared().performChanges {
-                if let heicData {
+                if let exportData {
                     let request = PHAssetCreationRequest.forAsset()
-                    request.addResource(with: .photo, data: heicData, options: nil)
+                    request.addResource(with: .photo, data: exportData, options: nil)
                 } else {
                     PHAssetChangeRequest.creationRequestForAsset(from: image)
                 }
@@ -518,20 +525,25 @@ struct ContentView: View {
         }
     }
 
-    private func makeHEICData(from image: UIImage, quality: CGFloat = 0.90) -> Data? {
-        let normalized: UIImage
-        if image.imageOrientation == .up {
-            normalized = image
-        } else {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0
-            format.opaque = true
-            let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
-            normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                image.draw(in: CGRect(origin: .zero, size: size))
-            }
+    private func normalizeUpright(_ image: UIImage) -> UIImage {
+        if image.imageOrientation == .up, image.scale == 1.0 {
+            return image
         }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
 
+    private func makePNGData(from image: UIImage) -> Data? {
+        return normalizeUpright(image).pngData()
+    }
+
+    private func makeHEICData(from image: UIImage, quality: CGFloat = 0.95) -> Data? {
+        let normalized = normalizeUpright(image)
         guard let cgImage = normalized.cgImage else { return nil }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
