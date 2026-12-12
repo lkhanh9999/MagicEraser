@@ -1,6 +1,8 @@
 import SwiftUI
 import PhotosUI
 import Photos
+import UniformTypeIdentifiers
+import ImageIO
 
 struct ContentView: View {
     @State private var selectedItem: PhotosPickerItem?
@@ -371,8 +373,15 @@ struct ContentView: View {
                 return
             }
 
+            let heicData = makeHEICData(from: image, quality: 0.90)
+
             PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
+                if let heicData {
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: heicData, options: nil)
+                } else {
+                    PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }
             } completionHandler: { success, error in
                 DispatchQueue.main.async {
                     if success {
@@ -383,5 +392,36 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func makeHEICData(from image: UIImage, quality: CGFloat = 0.90) -> Data? {
+        let normalized: UIImage
+        if image.imageOrientation == .up {
+            normalized = image
+        } else {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+            normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+        }
+
+        guard let cgImage = normalized.cgImage else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            UTType.heic.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
     }
 }
