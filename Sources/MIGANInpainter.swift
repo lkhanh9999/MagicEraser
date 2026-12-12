@@ -97,7 +97,6 @@ actor SAMObjectDetector {
             return (data, cachedEncWidth, cachedEncHeight)
         }
 
-        // Giải phóng decoder tạm thời khi chạy encoder để tối ưu RAM
         decoderSession = nil
 
         guard let encoderPath = Bundle.main.path(forResource: "mobile_sam_image_encoder", ofType: "onnx") else {
@@ -162,9 +161,8 @@ actor SAMObjectDetector {
 
         let ptX = Float(min(max(normPoint.x, 0), 1) * CGFloat(encW))
         let ptY = Float(min(max(normPoint.y, 0), 1) * CGFloat(encH))
-        let coordsData = floatsToData([ptX, ptY])
         let coordsTensor = try ORTValue(
-            tensorData: NSMutableData(data: coordsData),
+            tensorData: NSMutableData(data: floatsToData([ptX, ptY])),
             elementType: .float,
             shape: [1, 1, 2]
         )
@@ -442,10 +440,35 @@ actor MIGANInpainter {
             throw InpainterError.imageProcessingFailed
         }
 
-        let maskImage = renderMIGANMaskImage(width: width, height: height, strokes: strokes, objectMasks: objectMasks)
+        // Vẽ mask trắng (255 = xóa) trên nền đen (0 = giữ) rồi dilate để ăn hết viền bóng/mờ
+        let rawMaskImage = renderUnifiedEraseMask(
+            size: CGSize(width: width, height: height),
+            cropRect: CGRect(x: 0, y: 0, width: width, height: height),
+            fullImageSize: CGSize(width: width, height: height),
+            strokes: strokes,
+            objectMasks: objectMasks
+        )
+
+        let rawRGBA = try extractRGBAPixels(from: rawMaskImage, width: width, height: height)
+        let pixelCount = width * height
+        var eraseFlags = [UInt8](repeating: 0, count: pixelCount)
+        for i in 0..<pixelCount {
+            if rawRGBA[i * 4] > 0 { eraseFlags[i] = 255 }
+        }
+
+        let dilateRadius = objectMasks.isEmpty
+            ? max(2, Int(round(CGFloat(width) * 0.004)))
+            : max(6, Int(round(CGFloat(width) * 0.012)))
+        let dilatedErase = dilateMaskBytes(eraseFlags, width: width, height: height, radius: dilateRadius)
+
+        // MI-GAN quy ước: 0 = xóa, 255 = giữ
+        var miganMaskBytes = [UInt8](repeating: 255, count: pixelCount)
+        for i in 0..<pixelCount {
+            miganMaskBytes[i] = dilatedErase[i] > 0 ? 0 : 255
+        }
 
         let imageTensorData = try makeNCHWUInt8RGBData(from: workImage, width: width, height: height)
-        let maskTensorData = try makeUInt8MaskData(from: maskImage, width: width, height: height)
+        let maskTensorData = Data(miganMaskBytes)
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
         let maskShape: [NSNumber] = [1, 1, NSNumber(value: height), NSNumber(value: width)]
@@ -475,13 +498,13 @@ actor MIGANInpainter {
         let aiResult = try makeUIImage(fromNCHWUInt8Data: outputData, width: width, height: height)
 
         if needsDownscale {
+            let maskOverlay = try makeMaskOverlayImage(fromEraseBytes: dilatedErase, width: width, height: height)
             return autoreleasepool {
                 compositeCrop(
                     aiCropResult: aiResult,
                     onto: fullResImage,
                     cropRect: CGRect(origin: .zero, size: fullResImage.size),
-                    strokes: strokes,
-                    objectMasks: objectMasks
+                    maskOverlay: maskOverlay
                 )
             }
         } else {
@@ -508,16 +531,32 @@ actor MIGANInpainter {
 
         let croppedUI = UIImage(cgImage: croppedCG)
         let inputImage = resizeExact(croppedUI, targetSize: CGSize(width: modelSide, height: modelSide))
-        let maskImage = renderLaMaMaskImage(
-            targetSide: modelSide,
+        let rawMaskImage = renderUnifiedEraseMask(
+            size: CGSize(width: modelSide, height: modelSide),
             cropRect: cropRect,
             fullImageSize: fullResImage.size,
             strokes: strokes,
             objectMasks: objectMasks
         )
 
+        let rawRGBA = try extractRGBAPixels(from: rawMaskImage, width: modelSide, height: modelSide)
+        let pixelCount = modelSide * modelSide
+        var eraseFlags = [UInt8](repeating: 0, count: pixelCount)
+        for i in 0..<pixelCount {
+            // Mọi pixel > 0 (kể cả viền chống răng cưa) đều tính là vùng xóa để tránh loang màu viền
+            if rawRGBA[i * 4] > 0 { eraseFlags[i] = 255 }
+        }
+
+        // Nới rộng vùng xóa (~12px với ảnh chạm chọn, ~4px với nét tô tay)
+        let dilateRadius = objectMasks.isEmpty ? 4 : 12
+        let dilatedErase = dilateMaskBytes(eraseFlags, width: modelSide, height: modelSide, radius: dilateRadius)
+
+        var maskFloats = [Float](repeating: 0.0, count: pixelCount)
+        for i in 0..<pixelCount {
+            maskFloats[i] = dilatedErase[i] > 0 ? 1.0 : 0.0
+        }
+        let maskTensorData = maskFloats.withUnsafeBufferPointer { Data(buffer: $0) }
         let imageTensorData = try makeNCHWFloatRGBData(from: inputImage, width: modelSide, height: modelSide)
-        let maskTensorData = try makeFloatMaskData(from: maskImage, width: modelSide, height: modelSide)
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: modelSide), NSNumber(value: modelSide)]
         let maskShape: [NSNumber] = [1, 1, NSNumber(value: modelSide), NSNumber(value: modelSide)]
@@ -551,14 +590,14 @@ actor MIGANInpainter {
 
         let outputData = try resultTensor.tensorData() as Data
         let aiCropResult = try makeUIImage(fromNCHWFloatData: outputData, width: modelSide, height: modelSide)
+        let maskOverlay = try makeMaskOverlayImage(fromEraseBytes: dilatedErase, width: modelSide, height: modelSide)
 
         return autoreleasepool {
             compositeCrop(
                 aiCropResult: aiCropResult,
                 onto: fullResImage,
                 cropRect: cropRect,
-                strokes: strokes,
-                objectMasks: objectMasks
+                maskOverlay: maskOverlay
             )
         }
     }
@@ -577,7 +616,7 @@ actor MIGANInpainter {
         var maxY: CGFloat = 0
 
         for stroke in strokes {
-            let halfWidth = max(4.0, stroke.normalizedLineWidth * w) * 0.65 + 12.0
+            let halfWidth = max(4.0, stroke.normalizedLineWidth * w) * 0.7 + 16.0
             for pt in stroke.normalizedPoints {
                 let px = pt.x * w
                 let py = pt.y * h
@@ -588,12 +627,12 @@ actor MIGANInpainter {
             }
         }
 
+        let objPad = max(32.0, w * 0.03)
         for obj in objectMasks {
-            let pad: CGFloat = 16.0
-            minX = min(minX, obj.normalizedBounds.minX * w - pad)
-            maxX = max(maxX, obj.normalizedBounds.maxX * w + pad)
-            minY = min(minY, obj.normalizedBounds.minY * h - pad)
-            maxY = max(maxY, obj.normalizedBounds.maxY * h + pad)
+            minX = min(minX, obj.normalizedBounds.minX * w - objPad)
+            maxX = max(maxX, obj.normalizedBounds.maxX * w + objPad)
+            minY = min(minY, obj.normalizedBounds.minY * h - objPad)
+            maxY = max(maxY, obj.normalizedBounds.maxY * h + objPad)
         }
 
         minX = max(0, minX)
@@ -623,7 +662,186 @@ actor MIGANInpainter {
         )
     }
 
-    // MARK: - Image & Mask Helpers
+    // MARK: - Mask Dilation & Compositing
+    private func dilateMaskBytes(_ src: [UInt8], width: Int, height: Int, radius: Int) -> [UInt8] {
+        guard radius > 0, width > 0, height > 0 else { return src }
+        var temp = [UInt8](repeating: 0, count: width * height)
+        var dst = [UInt8](repeating: 0, count: width * height)
+
+        for y in 0..<height {
+            let row = y * width
+            var activeCount = 0
+            let initEnd = min(width - 1, radius)
+            for x in 0...initEnd {
+                if src[row + x] > 0 { activeCount += 1 }
+            }
+            for x in 0..<width {
+                if activeCount > 0 { temp[row + x] = 255 }
+                let leftOut = x - radius
+                if leftOut >= 0, src[row + leftOut] > 0 { activeCount -= 1 }
+                let rightIn = x + radius + 1
+                if rightIn < width, src[row + rightIn] > 0 { activeCount += 1 }
+            }
+        }
+
+        for x in 0..<width {
+            var activeCount = 0
+            let initEnd = min(height - 1, radius)
+            for y in 0...initEnd {
+                if temp[y * width + x] > 0 { activeCount += 1 }
+            }
+            for y in 0..<height {
+                if activeCount > 0 { dst[y * width + x] = 255 }
+                let topOut = y - radius
+                if topOut >= 0, temp[topOut * width + x] > 0 { activeCount -= 1 }
+                let bottomIn = y + radius + 1
+                if bottomIn < height, temp[bottomIn * width + x] > 0 { activeCount += 1 }
+            }
+        }
+
+        return dst
+    }
+
+    private func renderUnifiedEraseMask(
+        size: CGSize,
+        cropRect: CGRect,
+        fullImageSize: CGSize,
+        strokes: [EraseStroke],
+        objectMasks: [DetectedObjectMask]
+    ) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+
+        let scaleX = size.width / max(1, cropRect.width)
+        let scaleY = size.height / max(1, cropRect.height)
+        let avgScale = (scaleX + scaleY) / 2.0
+
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cgCtx = context.cgContext
+            cgCtx.setFillColor(UIColor.black.cgColor)
+            cgCtx.fill(CGRect(origin: .zero, size: size))
+
+            let fullMappedRect = CGRect(
+                x: -cropRect.minX * scaleX,
+                y: -cropRect.minY * scaleY,
+                width: fullImageSize.width * scaleX,
+                height: fullImageSize.height * scaleY
+            )
+            for obj in objectMasks {
+                obj.maskImage.draw(in: fullMappedRect)
+            }
+
+            cgCtx.setStrokeColor(UIColor.white.cgColor)
+            cgCtx.setFillColor(UIColor.white.cgColor)
+            cgCtx.setLineCap(.round)
+            cgCtx.setLineJoin(.round)
+
+            for stroke in strokes {
+                guard !stroke.normalizedPoints.isEmpty else { continue }
+                let fullLineWidth = max(4.0, stroke.normalizedLineWidth * fullImageSize.width)
+                let lineWidth = max(2.0, fullLineWidth * avgScale)
+                cgCtx.setLineWidth(lineWidth)
+
+                let first = CGPoint(
+                    x: (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX,
+                    y: (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
+                )
+
+                if stroke.normalizedPoints.count == 1 {
+                    let dotRect = CGRect(
+                        x: first.x - lineWidth / 2,
+                        y: first.y - lineWidth / 2,
+                        width: lineWidth,
+                        height: lineWidth
+                    )
+                    cgCtx.fillEllipse(in: dotRect)
+                } else {
+                    cgCtx.beginPath()
+                    cgCtx.move(to: first)
+                    for pt in stroke.normalizedPoints.dropFirst() {
+                        cgCtx.addLine(to: CGPoint(
+                            x: (pt.x * fullImageSize.width - cropRect.minX) * scaleX,
+                            y: (pt.y * fullImageSize.height - cropRect.minY) * scaleY
+                        ))
+                    }
+                    cgCtx.strokePath()
+                }
+            }
+        }
+    }
+
+    private func makeMaskOverlayImage(fromEraseBytes bytes: [UInt8], width: Int, height: Int) throws -> UIImage {
+        let count = width * height
+        var rgba = [UInt8](repeating: 0, count: count * 4)
+        for i in 0..<count where bytes[i] > 0 {
+            let base = i * 4
+            rgba[base] = 255
+            rgba[base + 1] = 255
+            rgba[base + 2] = 255
+            rgba[base + 3] = 255
+        }
+
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData) else {
+            throw InpainterError.imageProcessingFailed
+        }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            throw InpainterError.imageProcessingFailed
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private func compositeCrop(
+        aiCropResult: UIImage,
+        onto original: UIImage,
+        cropRect: CGRect,
+        maskOverlay: UIImage
+    ) -> UIImage {
+        let fullSize = original.size
+        let cropSize = cropRect.size
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+
+        let feather = max(3.0, min(10.0, fullSize.width * 0.0025))
+
+        let alphaMask = UIGraphicsImageRenderer(size: cropSize, format: format).image { context in
+            let cgCtx = context.cgContext
+            cgCtx.clear(CGRect(origin: .zero, size: cropSize))
+            cgCtx.setShadow(offset: .zero, blur: feather, color: UIColor.white.cgColor)
+            maskOverlay.draw(in: CGRect(origin: .zero, size: cropSize))
+        }
+
+        let maskedCropAI = UIGraphicsImageRenderer(size: cropSize, format: format).image { _ in
+            alphaMask.draw(in: CGRect(origin: .zero, size: cropSize))
+            aiCropResult.draw(in: CGRect(origin: .zero, size: cropSize), blendMode: .sourceIn, alpha: 1.0)
+        }
+
+        let opaqueFormat = UIGraphicsImageRendererFormat()
+        opaqueFormat.scale = 1.0
+        opaqueFormat.opaque = true
+
+        return UIGraphicsImageRenderer(size: fullSize, format: opaqueFormat).image { _ in
+            original.draw(in: CGRect(origin: .zero, size: fullSize))
+            maskedCropAI.draw(in: cropRect)
+        }
+    }
+
+    // MARK: - Image & Tensor Helpers
     private func normalizeOrientation(image: UIImage) -> UIImage {
         let pixelSize = CGSize(
             width: max(1, round(image.size.width * image.scale)),
@@ -669,227 +887,6 @@ actor MIGANInpainter {
         }
     }
 
-    private func compositeCrop(
-        aiCropResult: UIImage,
-        onto original: UIImage,
-        cropRect: CGRect,
-        strokes: [EraseStroke],
-        objectMasks: [DetectedObjectMask]
-    ) -> UIImage {
-        let fullSize = original.size
-        let cropSize = cropRect.size
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = false
-
-        let feather = max(4.0, min(14.0, fullSize.width * 0.004))
-
-        let alphaMask = UIGraphicsImageRenderer(size: cropSize, format: format).image { context in
-            let cgCtx = context.cgContext
-            cgCtx.clear(CGRect(origin: .zero, size: cropSize))
-            cgCtx.setShadow(offset: .zero, blur: feather, color: UIColor.white.cgColor)
-
-            let fullTargetRect = CGRect(
-                x: -cropRect.minX,
-                y: -cropRect.minY,
-                width: fullSize.width,
-                height: fullSize.height
-            )
-            for obj in objectMasks {
-                obj.maskImage.draw(in: fullTargetRect)
-            }
-
-            cgCtx.setStrokeColor(UIColor.white.cgColor)
-            cgCtx.setFillColor(UIColor.white.cgColor)
-            cgCtx.setLineCap(.round)
-            cgCtx.setLineJoin(.round)
-
-            for stroke in strokes {
-                guard !stroke.normalizedPoints.isEmpty else { continue }
-                let lineWidth = max(4.0, stroke.normalizedLineWidth * fullSize.width * 1.15)
-                cgCtx.setLineWidth(lineWidth)
-
-                let first = CGPoint(
-                    x: stroke.normalizedPoints[0].x * fullSize.width - cropRect.minX,
-                    y: stroke.normalizedPoints[0].y * fullSize.height - cropRect.minY
-                )
-
-                if stroke.normalizedPoints.count == 1 {
-                    let rect = CGRect(
-                        x: first.x - lineWidth / 2,
-                        y: first.y - lineWidth / 2,
-                        width: lineWidth,
-                        height: lineWidth
-                    )
-                    cgCtx.fillEllipse(in: rect)
-                } else {
-                    cgCtx.beginPath()
-                    cgCtx.move(to: first)
-                    for pt in stroke.normalizedPoints.dropFirst() {
-                        cgCtx.addLine(to: CGPoint(
-                            x: pt.x * fullSize.width - cropRect.minX,
-                            y: pt.y * fullSize.height - cropRect.minY
-                        ))
-                    }
-                    cgCtx.strokePath()
-                }
-            }
-        }
-
-        let maskedCropAI = UIGraphicsImageRenderer(size: cropSize, format: format).image { _ in
-            alphaMask.draw(in: CGRect(origin: .zero, size: cropSize))
-            aiCropResult.draw(in: CGRect(origin: .zero, size: cropSize), blendMode: .sourceIn, alpha: 1.0)
-        }
-
-        let opaqueFormat = UIGraphicsImageRendererFormat()
-        opaqueFormat.scale = 1.0
-        opaqueFormat.opaque = true
-
-        return UIGraphicsImageRenderer(size: fullSize, format: opaqueFormat).image { _ in
-            original.draw(in: CGRect(origin: .zero, size: fullSize))
-            maskedCropAI.draw(in: cropRect)
-        }
-    }
-
-    // MI-GAN mask: nền Trắng (255 = giữ), nét Đen (0 = xóa)
-    private func renderMIGANMaskImage(
-        width: Int,
-        height: Int,
-        strokes: [EraseStroke],
-        objectMasks: [DetectedObjectMask]
-    ) -> UIImage {
-        let size = CGSize(width: width, height: height)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-
-        return UIGraphicsImageRenderer(size: size, format: format).image { context in
-            let cgCtx = context.cgContext
-            cgCtx.setFillColor(UIColor.white.cgColor)
-            cgCtx.fill(CGRect(origin: .zero, size: size))
-
-            // Vẽ vùng vật thể MobileSAM (trắng -> đen bằng .difference, hơi nở nhẹ viền 4px để xóa sạch mép)
-            let dilate = max(2.0, CGFloat(width) * 0.003)
-            cgCtx.saveGState()
-            cgCtx.setShadow(offset: .zero, blur: dilate, color: UIColor.white.cgColor)
-            for obj in objectMasks {
-                obj.maskImage.draw(in: CGRect(origin: .zero, size: size), blendMode: .difference, alpha: 1.0)
-            }
-            cgCtx.restoreGState()
-
-            cgCtx.setStrokeColor(UIColor.black.cgColor)
-            cgCtx.setFillColor(UIColor.black.cgColor)
-            cgCtx.setLineCap(.round)
-            cgCtx.setLineJoin(.round)
-
-            for stroke in strokes {
-                guard !stroke.normalizedPoints.isEmpty else { continue }
-                let lineWidth = max(2.0, stroke.normalizedLineWidth * CGFloat(width))
-                cgCtx.setLineWidth(lineWidth)
-
-                let first = CGPoint(
-                    x: stroke.normalizedPoints[0].x * CGFloat(width),
-                    y: stroke.normalizedPoints[0].y * CGFloat(height)
-                )
-
-                if stroke.normalizedPoints.count == 1 {
-                    let dotRect = CGRect(
-                        x: first.x - lineWidth / 2,
-                        y: first.y - lineWidth / 2,
-                        width: lineWidth,
-                        height: lineWidth
-                    )
-                    cgCtx.fillEllipse(in: dotRect)
-                } else {
-                    cgCtx.beginPath()
-                    cgCtx.move(to: first)
-                    for pt in stroke.normalizedPoints.dropFirst() {
-                        cgCtx.addLine(to: CGPoint(
-                            x: pt.x * CGFloat(width),
-                            y: pt.y * CGFloat(height)
-                        ))
-                    }
-                    cgCtx.strokePath()
-                }
-            }
-        }
-    }
-
-    // LaMa mask: nền Đen (0.0 = giữ), nét Trắng (1.0 = xóa)
-    private func renderLaMaMaskImage(
-        targetSide: Int,
-        cropRect: CGRect,
-        fullImageSize: CGSize,
-        strokes: [EraseStroke],
-        objectMasks: [DetectedObjectMask]
-    ) -> UIImage {
-        let size = CGSize(width: targetSide, height: targetSide)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-
-        let scaleX = CGFloat(targetSide) / cropRect.width
-        let scaleY = CGFloat(targetSide) / cropRect.height
-        let avgScale = (scaleX + scaleY) / 2.0
-
-        return UIGraphicsImageRenderer(size: size, format: format).image { context in
-            let cgCtx = context.cgContext
-            cgCtx.setFillColor(UIColor.black.cgColor)
-            cgCtx.fill(CGRect(origin: .zero, size: size))
-
-            let fullMappedRect = CGRect(
-                x: -cropRect.minX * scaleX,
-                y: -cropRect.minY * scaleY,
-                width: fullImageSize.width * scaleX,
-                height: fullImageSize.height * scaleY
-            )
-            cgCtx.saveGState()
-            cgCtx.setShadow(offset: .zero, blur: 3.0, color: UIColor.white.cgColor)
-            for obj in objectMasks {
-                obj.maskImage.draw(in: fullMappedRect)
-            }
-            cgCtx.restoreGState()
-
-            cgCtx.setStrokeColor(UIColor.white.cgColor)
-            cgCtx.setFillColor(UIColor.white.cgColor)
-            cgCtx.setLineCap(.round)
-            cgCtx.setLineJoin(.round)
-
-            for stroke in strokes {
-                guard !stroke.normalizedPoints.isEmpty else { continue }
-                let fullLineWidth = max(4.0, stroke.normalizedLineWidth * fullImageSize.width)
-                let lineWidth = max(2.0, fullLineWidth * avgScale)
-                cgCtx.setLineWidth(lineWidth)
-
-                let first = CGPoint(
-                    x: (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX,
-                    y: (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
-                )
-
-                if stroke.normalizedPoints.count == 1 {
-                    let dotRect = CGRect(
-                        x: first.x - lineWidth / 2,
-                        y: first.y - lineWidth / 2,
-                        width: lineWidth,
-                        height: lineWidth
-                    )
-                    cgCtx.fillEllipse(in: dotRect)
-                } else {
-                    cgCtx.beginPath()
-                    cgCtx.move(to: first)
-                    for pt in stroke.normalizedPoints.dropFirst() {
-                        cgCtx.addLine(to: CGPoint(
-                            x: (pt.x * fullImageSize.width - cropRect.minX) * scaleX,
-                            y: (pt.y * fullImageSize.height - cropRect.minY) * scaleY
-                        ))
-                    }
-                    cgCtx.strokePath()
-                }
-            }
-        }
-    }
-
-    // MARK: - Tensor Conversion
     private func extractRGBAPixels(from image: UIImage, width: Int, height: Int) throws -> [UInt8] {
         guard let cgImage = image.cgImage else {
             throw InpainterError.imageProcessingFailed
@@ -929,17 +926,6 @@ actor MIGANInpainter {
         return Data(nchw)
     }
 
-    private func makeUInt8MaskData(from maskImage: UIImage, width: Int, height: Int) throws -> Data {
-        let rgba = try extractRGBAPixels(from: maskImage, width: width, height: height)
-        let pixelCount = width * height
-        var maskBytes = [UInt8](repeating: 255, count: pixelCount)
-
-        for i in 0..<pixelCount {
-            maskBytes[i] = rgba[i * 4] < 128 ? 0 : 255
-        }
-        return Data(maskBytes)
-    }
-
     private func makeNCHWFloatRGBData(from image: UIImage, width: Int, height: Int) throws -> Data {
         let rgba = try extractRGBAPixels(from: image, width: width, height: height)
         let pixelCount = width * height
@@ -950,17 +936,6 @@ actor MIGANInpainter {
             floats[i] = Float(rgba[base]) / 255.0
             floats[pixelCount + i] = Float(rgba[base + 1]) / 255.0
             floats[2 * pixelCount + i] = Float(rgba[base + 2]) / 255.0
-        }
-        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
-    }
-
-    private func makeFloatMaskData(from maskImage: UIImage, width: Int, height: Int) throws -> Data {
-        let rgba = try extractRGBAPixels(from: maskImage, width: width, height: height)
-        let pixelCount = width * height
-        var floats = [Float](repeating: 0, count: pixelCount)
-
-        for i in 0..<pixelCount {
-            floats[i] = rgba[i * 4] >= 128 ? 1.0 : 0.0
         }
         return floats.withUnsafeBufferPointer { Data(buffer: $0) }
     }
