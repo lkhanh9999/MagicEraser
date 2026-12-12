@@ -199,11 +199,6 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             Text("Chọn một bức ảnh để bắt đầu")
                 .font(.headline)
-            Text("Khoanh tròn vật thể kiểu S24 Ultra, chạm chọn hoặc tô nét.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
 
             PhotosPicker(selection: $selectedItem, matching: .images) {
                 Text("Mở Thư viện ảnh")
