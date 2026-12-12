@@ -21,10 +21,19 @@ struct ContentView: View {
     @State private var alertMessage: String?
 
     private let inpainter = MIGANInpainter()
+    private let maxHistoryCount = 10
 
     private var currentImage: UIImage? {
         guard historyIndex >= 0, historyIndex < imageHistory.count else { return nil }
         return imageHistory[historyIndex]
+    }
+
+    private var canUndo: Bool {
+        !strokes.isEmpty || historyIndex > 0
+    }
+
+    private var canRedo: Bool {
+        !redoStrokes.isEmpty || historyIndex < imageHistory.count - 1
     }
 
     var body: some View {
@@ -41,6 +50,7 @@ struct ContentView: View {
                             zoomScale: $zoomScale,
                             panOffset: $panOffset
                         )
+                        .allowsHitTesting(!isProcessing)
 
                         if isProcessing {
                             Color.black.opacity(0.45)
@@ -71,18 +81,21 @@ struct ContentView: View {
                                             .padding(.vertical, 8)
                                             .background(.ultraThinMaterial, in: Capsule())
                                     }
+                                    .disabled(isProcessing)
                                 }
 
                                 Spacer()
 
-                                Label("Giữ để xem ảnh gốc", systemImage: "eye")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .onLongPressGesture(minimumDuration: 0.01, pressing: { pressing in
-                                        showOriginalPreview = pressing
-                                    }, perform: {})
+                                if historyIndex > 0 {
+                                    Label("Giữ để xem ảnh gốc", systemImage: "eye")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .onLongPressGesture(minimumDuration: 0.01, pressing: { pressing in
+                                            showOriginalPreview = pressing
+                                        }, perform: {})
+                                }
                             }
                             .padding()
                             Spacer()
@@ -101,6 +114,7 @@ struct ContentView: View {
                     PhotosPicker(selection: $selectedItem, matching: .images) {
                         Label("Chọn ảnh", systemImage: "photo.on.rectangle")
                     }
+                    .disabled(isProcessing)
                 }
 
                 if let activeImage = currentImage {
@@ -111,12 +125,14 @@ struct ContentView: View {
                         ) {
                             Image(systemName: "square.and.arrow.up")
                         }
+                        .disabled(isProcessing)
 
                         Button {
                             saveToPhotoLibrary(activeImage)
                         } label: {
                             Image(systemName: "square.and.arrow.down")
                         }
+                        .disabled(isProcessing)
                     }
                 }
             }
@@ -171,28 +187,49 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Button {
                     isZoomMode.toggle()
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: isZoomMode ? "hand.draw" : "magnifyingglass")
+                        Image(systemName: isZoomMode ? "magnifyingglass" : "paintbrush.pointed")
+                            .font(.system(size: 16))
                         Text(isZoomMode ? "Đang Zoom" : "Đang Tô nét")
                             .font(.caption2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
+                    .frame(minWidth: 52)
                 }
-                .foregroundStyle(isZoomMode ? .orange : .primary)
+                .foregroundStyle(isZoomMode ? .orange : .blue)
 
                 Button {
                     undoAction()
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 16))
                         Text("Hoàn tác")
                             .font(.caption2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
-                .disabled(strokes.isEmpty && historyIndex <= 0)
+                .disabled(!canUndo)
+
+                Button {
+                    redoAction()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 16))
+                        Text("Làm lại")
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .disabled(!canRedo)
 
                 Button {
                     strokes.removeAll()
@@ -200,20 +237,25 @@ struct ContentView: View {
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: "trash")
+                            .font(.system(size: 16))
                         Text("Xóa nét")
                             .font(.caption2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 .disabled(strokes.isEmpty)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button {
                     runErase()
                 } label: {
                     Label("Xóa ngay", systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .background(strokes.isEmpty ? Color.gray.opacity(0.4) : Color.blue, in: Capsule())
                         .foregroundColor(.white)
@@ -224,13 +266,21 @@ struct ContentView: View {
         }
         .padding(.vertical, 12)
         .background(.bar)
+        .disabled(isProcessing)
     }
 
     private func loadSelectedPhoto(_ item: PhotosPickerItem?) {
         guard let item else { return }
         Task {
-            if let data = try? await item.loadTransferable(type: Data.self),
-               let uiImage = UIImage(data: data) {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self),
+                      let uiImage = UIImage(data: data) else {
+                    await MainActor.run {
+                        alertMessage = "Không thể đọc dữ liệu ảnh. Nếu ảnh nằm trên iCloud, hãy kiểm tra kết nối mạng."
+                    }
+                    return
+                }
+
                 await MainActor.run {
                     originalImage = uiImage
                     imageHistory = [uiImage]
@@ -240,6 +290,11 @@ struct ContentView: View {
                     zoomScale = 1.0
                     panOffset = .zero
                     isZoomMode = false
+                    showOriginalPreview = false
+                }
+            } catch {
+                await MainActor.run {
+                    alertMessage = "Lỗi tải ảnh: \(error.localizedDescription)"
                 }
             }
         }
@@ -254,19 +309,36 @@ struct ContentView: View {
         }
     }
 
+    private func redoAction() {
+        if !redoStrokes.isEmpty {
+            let stroke = redoStrokes.removeLast()
+            strokes.append(stroke)
+        } else if historyIndex < imageHistory.count - 1 {
+            historyIndex += 1
+        }
+    }
+
     private func runErase() {
         guard let activeImage = currentImage, !strokes.isEmpty else { return }
         let strokesToApply = strokes
+        let sessionOriginal = originalImage
         isProcessing = true
 
         Task {
             do {
                 let result = try await inpainter.inpaint(image: activeImage, strokes: strokesToApply)
                 await MainActor.run {
+                    guard sessionOriginal === originalImage else {
+                        isProcessing = false
+                        return
+                    }
                     if historyIndex < imageHistory.count - 1 {
                         imageHistory = Array(imageHistory.prefix(historyIndex + 1))
                     }
                     imageHistory.append(result)
+                    if imageHistory.count > maxHistoryCount {
+                        imageHistory.removeFirst()
+                    }
                     historyIndex = imageHistory.count - 1
                     strokes.removeAll()
                     redoStrokes.removeAll()
