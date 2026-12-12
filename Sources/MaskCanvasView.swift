@@ -34,17 +34,23 @@ struct MaskCanvasView: View {
                     .frame(width: fittedSize.width, height: fittedSize.height)
                     .allowsHitTesting(false)
                 }
+                .contentShape(Rectangle())
                 .gesture(drawGesture(canvasSize: fittedSize), including: isZoomMode ? .none : .all)
                 .scaleEffect(zoomScale)
                 .offset(panOffset)
             }
             .contentShape(Rectangle())
-            .gesture(panGesture(), including: isZoomMode ? .all : .none)
+            .gesture(panGesture(), including: isZoomMode ? .gesture : .subviews)
             .simultaneousGesture(magnifyGesture())
             .clipped()
             .onChange(of: zoomScale) { newValue in
                 if newValue == 1.0 {
                     lastZoomScale = 1.0
+                    lastPanOffset = .zero
+                }
+            }
+            .onChange(of: panOffset) { newValue in
+                if newValue == .zero {
                     lastPanOffset = .zero
                 }
             }
@@ -87,7 +93,7 @@ struct MaskCanvasView: View {
     private func drawGesture(canvasSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                guard canvasSize.width > 0, canvasSize.height > 0 else { return }
+                guard !isZoomMode, canvasSize.width > 0, canvasSize.height > 0 else { return }
                 let normX = min(max(value.location.x / canvasSize.width, 0), 1)
                 let normY = min(max(value.location.y / canvasSize.height, 0), 1)
                 let pt = CGPoint(x: normX, y: normY)
@@ -102,6 +108,10 @@ struct MaskCanvasView: View {
                 }
             }
             .onEnded { _ in
+                guard !isZoomMode else {
+                    currentStroke = nil
+                    return
+                }
                 if let finished = currentStroke {
                     strokes.append(finished)
                     redoStrokes.removeAll()
@@ -113,6 +123,7 @@ struct MaskCanvasView: View {
     private func panGesture() -> some Gesture {
         DragGesture()
             .onChanged { value in
+                guard isZoomMode else { return }
                 panOffset = CGSize(
                     width: lastPanOffset.width + value.translation.width,
                     height: lastPanOffset.height + value.translation.height
