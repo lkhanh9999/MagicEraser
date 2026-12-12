@@ -42,9 +42,23 @@ actor MIGANInpainter {
     func inpaint(image: UIImage, strokes: [EraseStroke], maxDimension: CGFloat = 2048) async throws -> UIImage {
         let session = try getSession()
 
-        let normalizedImage = normalizeAndResize(image: image, maxDimension: maxDimension)
-        let width = Int(normalizedImage.size.width)
-        let height = Int(normalizedImage.size.height)
+        // 1. Chuẩn hóa hướng xoay ở đúng độ phân giải gốc (VD: 3024 x 4032)
+        let fullResImage = normalizeOrientation(image: image)
+        let fullWidth = Int(fullResImage.size.width)
+        let fullHeight = Int(fullResImage.size.height)
+
+        guard fullWidth > 0, fullHeight > 0 else {
+            throw InpainterError.imageProcessingFailed
+        }
+
+        // 2. Thu nhỏ bản làm việc về maxDimension (2048) để chạy AI nhẹ RAM
+        let needsDownscale = max(fullWidth, fullHeight) > Int(maxDimension)
+        let workImage = needsDownscale
+            ? resizeImage(fullResImage, maxDimension: maxDimension)
+            : fullResImage
+
+        let width = Int(workImage.size.width)
+        let height = Int(workImage.size.height)
 
         guard width > 0, height > 0 else {
             throw InpainterError.imageProcessingFailed
@@ -52,7 +66,7 @@ actor MIGANInpainter {
 
         let maskImage = renderMaskImage(width: width, height: height, strokes: strokes)
 
-        let imageTensorData = try makeNCHWRGBData(from: normalizedImage, width: width, height: height)
+        let imageTensorData = try makeNCHWRGBData(from: workImage, width: width, height: height)
         let maskTensorData = try makeMaskData(from: maskImage, width: width, height: height)
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
@@ -80,10 +94,42 @@ actor MIGANInpainter {
         }
 
         let outputData = try resultTensor.tensorData() as Data
-        return try makeUIImage(fromNCHWRGBData: outputData, width: width, height: height)
+        let aiResult = try makeUIImage(fromNCHWRGBData: outputData, width: width, height: height)
+
+        // 3. Nếu ảnh gốc lớn hơn 2048, chỉ ghép vùng vừa xóa lên ảnh gốc để giữ nguyên 12 MP
+        if needsDownscale {
+            return autoreleasepool {
+                composite(aiResult: aiResult, onto: fullResImage, strokes: strokes)
+            }
+        } else {
+            return aiResult
+        }
     }
 
-    private func normalizeAndResize(image: UIImage, maxDimension: CGFloat) -> UIImage {
+    private func normalizeOrientation(image: UIImage) -> UIImage {
+        let pixelSize = CGSize(
+            width: max(1, round(image.size.width * image.scale)),
+            height: max(1, round(image.size.height * image.scale))
+        )
+
+        if image.imageOrientation == .up,
+           image.scale == 1.0,
+           let cg = image.cgImage,
+           cg.width == Int(pixelSize.width),
+           cg.height == Int(pixelSize.height) {
+            return image
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+
+        return UIGraphicsImageRenderer(size: pixelSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: pixelSize))
+        }
+    }
+
+    private func resizeImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
         let origSize = image.size
         let maxSide = max(origSize.width, origSize.height)
         let scaleFactor = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
@@ -97,9 +143,75 @@ actor MIGANInpainter {
         format.scale = 1.0
         format.opaque = true
 
-        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        return renderer.image { _ in
+        return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
+    private func composite(aiResult: UIImage, onto original: UIImage, strokes: [EraseStroke]) -> UIImage {
+        let size = original.size
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+
+        let feather = max(4.0, min(14.0, size.width * 0.004))
+
+        // Tạo mask alpha có viền mờ tự nhiên ở kích thước ảnh gốc
+        let alphaMask = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cgCtx = context.cgContext
+            cgCtx.clear(CGRect(origin: .zero, size: size))
+            cgCtx.setShadow(offset: .zero, blur: feather, color: UIColor.black.cgColor)
+            cgCtx.setStrokeColor(UIColor.black.cgColor)
+            cgCtx.setFillColor(UIColor.black.cgColor)
+            cgCtx.setLineCap(.round)
+            cgCtx.setLineJoin(.round)
+
+            for stroke in strokes {
+                guard !stroke.normalizedPoints.isEmpty else { continue }
+                let lineWidth = max(4.0, stroke.normalizedLineWidth * size.width * 1.15)
+                cgCtx.setLineWidth(lineWidth)
+
+                let first = CGPoint(
+                    x: stroke.normalizedPoints[0].x * size.width,
+                    y: stroke.normalizedPoints[0].y * size.height
+                )
+
+                if stroke.normalizedPoints.count == 1 {
+                    let rect = CGRect(
+                        x: first.x - lineWidth / 2,
+                        y: first.y - lineWidth / 2,
+                        width: lineWidth,
+                        height: lineWidth
+                    )
+                    cgCtx.fillEllipse(in: rect)
+                } else {
+                    cgCtx.beginPath()
+                    cgCtx.move(to: first)
+                    for pt in stroke.normalizedPoints.dropFirst() {
+                        cgCtx.addLine(to: CGPoint(
+                            x: pt.x * size.width,
+                            y: pt.y * size.height
+                        ))
+                    }
+                    cgCtx.strokePath()
+                }
+            }
+        }
+
+        // Lọc lấy đúng phần ảnh AI bên trong vùng nét tô
+        let maskedAI = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            alphaMask.draw(in: CGRect(origin: .zero, size: size))
+            aiResult.draw(in: CGRect(origin: .zero, size: size), blendMode: .sourceIn, alpha: 1.0)
+        }
+
+        // Dán đè lên ảnh gốc 12 MP
+        let opaqueFormat = UIGraphicsImageRendererFormat()
+        opaqueFormat.scale = 1.0
+        opaqueFormat.opaque = true
+
+        return UIGraphicsImageRenderer(size: size, format: opaqueFormat).image { _ in
+            original.draw(in: CGRect(origin: .zero, size: size))
+            maskedAI.draw(in: CGRect(origin: .zero, size: size))
         }
     }
 
