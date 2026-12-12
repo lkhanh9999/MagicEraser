@@ -89,12 +89,22 @@ struct ContentView: View {
                                 if historyIndex > 0 {
                                     Label("Giữ để xem ảnh gốc", systemImage: "eye")
                                         .font(.caption.weight(.semibold))
+                                        .foregroundStyle(showOriginalPreview ? .blue : .primary)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
                                         .background(.ultraThinMaterial, in: Capsule())
-                                        .onLongPressGesture(minimumDuration: 0.01, pressing: { pressing in
-                                            showOriginalPreview = pressing
-                                        }, perform: {})
+                                        .contentShape(Capsule())
+                                        .gesture(
+                                            DragGesture(minimumDistance: 0)
+                                                .onChanged { _ in
+                                                    if !showOriginalPreview {
+                                                        showOriginalPreview = true
+                                                    }
+                                                }
+                                                .onEnded { _ in
+                                                    showOriginalPreview = false
+                                                }
+                                        )
                                 }
                             }
                             .padding()
@@ -194,12 +204,11 @@ struct ContentView: View {
                     VStack(spacing: 4) {
                         Image(systemName: isZoomMode ? "magnifyingglass" : "paintbrush.pointed")
                             .font(.system(size: 16))
-                        Text(isZoomMode ? "Đang Zoom" : "Đang Tô nét")
+                        Text(isZoomMode ? "Zoom" : "Tô nét")
                             .font(.caption2)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .fixedSize()
                     }
-                    .frame(minWidth: 52)
                 }
                 .foregroundStyle(isZoomMode ? .orange : .blue)
 
