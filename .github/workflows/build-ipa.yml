@@ -1,0 +1,55 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Download MI-GAN ONNX Model
+        run: |
+          mkdir -p Resources
+          curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o Resources/migan_pipeline_v2.onnx
+          ls -lh Resources/migan_pipeline_v2.onnx
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Resolve Swift Packages
+        run: xcodebuild -resolvePackageDependencies -project MagicEraser.xcodeproj -scheme MagicEraser
+
+      - name: Build & Archive (Unsigned)
+        run: |
+          xcodebuild -project MagicEraser.xcodeproj \
+            -scheme MagicEraser \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MagicEraser.xcarchive \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/MagicEraser.xcarchive/Products/Applications/MagicEraser.app Payload/
+          zip -qr MagicEraser-unsigned.ipa Payload
+          ls -lh MagicEraser-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagicEraser-unsigned-ipa
+          path: MagicEraser-unsigned.ipa
+          retention-days: 14
