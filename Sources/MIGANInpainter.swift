@@ -1,15 +1,43 @@
 import UIKit
 import OnnxRuntimeBindings
 
+enum InpaintingModel: String, CaseIterable, Identifiable {
+    case migan
+    case lama
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .migan: return "MI-GAN (Nhanh)"
+        case .lama: return "LaMa (Nền khó)"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .migan: return "MI-GAN"
+        case .lama: return "LaMa"
+        }
+    }
+
+    var resourceName: String {
+        switch self {
+        case .migan: return "migan_pipeline_v2"
+        case .lama: return "lama_fp32"
+        }
+    }
+}
+
 enum InpainterError: LocalizedError {
-    case modelNotFound
+    case modelNotFound(String)
     case imageProcessingFailed
     case inferenceFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .modelNotFound:
-            return "Không tìm thấy file migan_pipeline_v2.onnx trong ứng dụng."
+        case .modelNotFound(let name):
+            return "Không tìm thấy file \(name).onnx trong ứng dụng."
         case .imageProcessingFailed:
             return "Không thể xử lý dữ liệu ảnh."
         case .inferenceFailed(let msg):
@@ -20,29 +48,47 @@ enum InpainterError: LocalizedError {
 
 actor MIGANInpainter {
     private var env: ORTEnv?
-    private var session: ORTSession?
+    private var activeModel: InpaintingModel?
+    private var activeSession: ORTSession?
 
-    private func getSession() throws -> ORTSession {
-        if let session { return session }
-
-        guard let modelPath = Bundle.main.path(forResource: "migan_pipeline_v2", ofType: "onnx") else {
-            throw InpainterError.modelNotFound
+    private func getSession(for model: InpaintingModel) throws -> ORTSession {
+        if let activeSession, activeModel == model {
+            return activeSession
         }
 
-        let ortEnv = try ORTEnv(loggingLevel: .warning)
+        // Giải phóng session cũ trước khi nạp model mới để tiết kiệm RAM
+        activeSession = nil
+        activeModel = nil
+
+        guard let modelPath = Bundle.main.path(forResource: model.resourceName, ofType: "onnx") else {
+            throw InpainterError.modelNotFound(model.resourceName)
+        }
+
+        let ortEnv: ORTEnv
+        if let existingEnv = env {
+            ortEnv = existingEnv
+        } else {
+            ortEnv = try ORTEnv(loggingLevel: .warning)
+            self.env = ortEnv
+        }
+
         let options = try ORTSessionOptions()
         try options.setGraphOptimizationLevel(.all)
 
-        let ortSession = try ORTSession(env: ortEnv, modelPath: modelPath, sessionOptions: options)
-        self.env = ortEnv
-        self.session = ortSession
-        return ortSession
+        let session = try ORTSession(env: ortEnv, modelPath: modelPath, sessionOptions: options)
+        self.activeModel = model
+        self.activeSession = session
+        return session
     }
 
-    func inpaint(image: UIImage, strokes: [EraseStroke], maxDimension: CGFloat = 2048) async throws -> UIImage {
-        let session = try getSession()
+    func inpaint(
+        image: UIImage,
+        strokes: [EraseStroke],
+        model: InpaintingModel = .migan,
+        maxDimension: CGFloat = 2048
+    ) async throws -> UIImage {
+        let session = try getSession(for: model)
 
-        // 1. Chuẩn hóa hướng xoay ở đúng độ phân giải gốc (VD: 3024 x 4032)
         let fullResImage = normalizeOrientation(image: image)
         let fullWidth = Int(fullResImage.size.width)
         let fullHeight = Int(fullResImage.size.height)
@@ -51,7 +97,36 @@ actor MIGANInpainter {
             throw InpainterError.imageProcessingFailed
         }
 
-        // 2. Thu nhỏ bản làm việc về maxDimension (2048) để chạy AI nhẹ RAM
+        switch model {
+        case .migan:
+            return try runMIGAN(
+                session: session,
+                fullResImage: fullResImage,
+                fullWidth: fullWidth,
+                fullHeight: fullHeight,
+                strokes: strokes,
+                maxDimension: maxDimension
+            )
+        case .lama:
+            return try runLaMa(
+                session: session,
+                fullResImage: fullResImage,
+                fullWidth: fullWidth,
+                fullHeight: fullHeight,
+                strokes: strokes
+            )
+        }
+    }
+
+    // MARK: - MI-GAN Pipeline
+    private func runMIGAN(
+        session: ORTSession,
+        fullResImage: UIImage,
+        fullWidth: Int,
+        fullHeight: Int,
+        strokes: [EraseStroke],
+        maxDimension: CGFloat
+    ) throws -> UIImage {
         let needsDownscale = max(fullWidth, fullHeight) > Int(maxDimension)
         let workImage = needsDownscale
             ? resizeImage(fullResImage, maxDimension: maxDimension)
@@ -64,10 +139,10 @@ actor MIGANInpainter {
             throw InpainterError.imageProcessingFailed
         }
 
-        let maskImage = renderMaskImage(width: width, height: height, strokes: strokes)
+        let maskImage = renderMIGANMaskImage(width: width, height: height, strokes: strokes)
 
-        let imageTensorData = try makeNCHWRGBData(from: workImage, width: width, height: height)
-        let maskTensorData = try makeMaskData(from: maskImage, width: width, height: height)
+        let imageTensorData = try makeNCHWUInt8RGBData(from: workImage, width: width, height: height)
+        let maskTensorData = try makeUInt8MaskData(from: maskImage, width: width, height: height)
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
         let maskShape: [NSNumber] = [1, 1, NSNumber(value: height), NSNumber(value: width)]
@@ -90,22 +165,146 @@ actor MIGANInpainter {
         )
 
         guard let resultTensor = outputs["result"] else {
-            throw InpainterError.inferenceFailed("Không nhận được kết quả 'result' từ mô hình.")
+            throw InpainterError.inferenceFailed("Không nhận được kết quả 'result' từ MI-GAN.")
         }
 
         let outputData = try resultTensor.tensorData() as Data
-        let aiResult = try makeUIImage(fromNCHWRGBData: outputData, width: width, height: height)
+        let aiResult = try makeUIImage(fromNCHWUInt8Data: outputData, width: width, height: height)
 
-        // 3. Nếu ảnh gốc lớn hơn 2048, chỉ ghép vùng vừa xóa lên ảnh gốc để giữ nguyên 12 MP
         if needsDownscale {
             return autoreleasepool {
-                composite(aiResult: aiResult, onto: fullResImage, strokes: strokes)
+                compositeCrop(
+                    aiCropResult: aiResult,
+                    onto: fullResImage,
+                    cropRect: CGRect(origin: .zero, size: fullResImage.size),
+                    strokes: strokes
+                )
             }
         } else {
             return aiResult
         }
     }
 
+    // MARK: - LaMa Pipeline (Smart Crop 512x512 + Composite 12MP)
+    private func runLaMa(
+        session: ORTSession,
+        fullResImage: UIImage,
+        fullWidth: Int,
+        fullHeight: Int,
+        strokes: [EraseStroke]
+    ) throws -> UIImage {
+        let modelSide = 512
+        let cropRect = computeLaMaCropRect(imageSize: fullResImage.size, strokes: strokes)
+
+        guard let fullCG = fullResImage.cgImage,
+              let croppedCG = fullCG.cropping(to: cropRect) else {
+            throw InpainterError.imageProcessingFailed
+        }
+
+        let croppedUI = UIImage(cgImage: croppedCG)
+        let inputImage = resizeExact(croppedUI, targetSize: CGSize(width: modelSide, height: modelSide))
+        let maskImage = renderLaMaMaskImage(
+            targetSide: modelSide,
+            cropRect: cropRect,
+            fullImageSize: fullResImage.size,
+            strokes: strokes
+        )
+
+        let imageTensorData = try makeNCHWFloatRGBData(from: inputImage, width: modelSide, height: modelSide)
+        let maskTensorData = try makeFloatMaskData(from: maskImage, width: modelSide, height: modelSide)
+
+        let imageShape: [NSNumber] = [1, 3, NSNumber(value: modelSide), NSNumber(value: modelSide)]
+        let maskShape: [NSNumber] = [1, 1, NSNumber(value: modelSide), NSNumber(value: modelSide)]
+
+        let imageTensor = try ORTValue(
+            tensorData: NSMutableData(data: imageTensorData),
+            elementType: .float,
+            shape: imageShape
+        )
+        let maskTensor = try ORTValue(
+            tensorData: NSMutableData(data: maskTensorData),
+            elementType: .float,
+            shape: maskShape
+        )
+
+        let inNames = (try? session.inputNames()) ?? ["image", "mask"]
+        let outNames = (try? session.outputNames()) ?? ["output"]
+        let imageKey = inNames.contains("image") ? "image" : (inNames.first ?? "image")
+        let maskKey = inNames.contains("mask") ? "mask" : (inNames.dropFirst().first ?? "mask")
+        let outKey = outNames.first ?? "output"
+
+        let outputs = try session.run(
+            withInputs: [imageKey: imageTensor, maskKey: maskTensor],
+            outputNames: Set([outKey]),
+            runOptions: nil
+        )
+
+        guard let resultTensor = outputs[outKey] else {
+            throw InpainterError.inferenceFailed("Không nhận được kết quả từ LaMa.")
+        }
+
+        let outputData = try resultTensor.tensorData() as Data
+        let aiCropResult = try makeUIImage(fromNCHWFloatData: outputData, width: modelSide, height: modelSide)
+
+        return autoreleasepool {
+            compositeCrop(
+                aiCropResult: aiCropResult,
+                onto: fullResImage,
+                cropRect: cropRect,
+                strokes: strokes
+            )
+        }
+    }
+
+    private func computeLaMaCropRect(imageSize: CGSize, strokes: [EraseStroke]) -> CGRect {
+        let w = imageSize.width
+        let h = imageSize.height
+
+        var minX = w
+        var maxX: CGFloat = 0
+        var minY = h
+        var maxY: CGFloat = 0
+
+        for stroke in strokes {
+            let halfWidth = max(4.0, stroke.normalizedLineWidth * w) * 0.65 + 12.0
+            for pt in stroke.normalizedPoints {
+                let px = pt.x * w
+                let py = pt.y * h
+                minX = min(minX, px - halfWidth)
+                maxX = max(maxX, px + halfWidth)
+                minY = min(minY, py - halfWidth)
+                maxY = max(maxY, py + halfWidth)
+            }
+        }
+
+        minX = max(0, minX)
+        minY = max(0, minY)
+        maxX = min(w, maxX)
+        maxY = min(h, maxY)
+
+        let boxW = max(1, maxX - minX)
+        let boxH = max(1, maxY - minY)
+        let centerX = (minX + maxX) / 2
+        let centerY = (minY + maxY) / 2
+
+        let desiredSide = max(512.0, max(boxW, boxH) * 2.2)
+        let cropW = min(w, desiredSide)
+        let cropH = min(h, desiredSide)
+
+        var originX = centerX - cropW / 2
+        var originY = centerY - cropH / 2
+        originX = min(max(0, originX), w - cropW)
+        originY = min(max(0, originY), h - cropH)
+
+        return CGRect(
+            x: floor(originX),
+            y: floor(originY),
+            width: max(1, floor(cropW)),
+            height: max(1, floor(cropH))
+        )
+    }
+
+    // MARK: - Image & Mask Helpers
     private func normalizeOrientation(image: UIImage) -> UIImage {
         let pixelSize = CGSize(
             width: max(1, round(image.size.width * image.scale)),
@@ -138,7 +337,10 @@ actor MIGANInpainter {
             width: max(1, floor(origSize.width * scaleFactor)),
             height: max(1, floor(origSize.height * scaleFactor))
         )
+        return resizeExact(image, targetSize: targetSize)
+    }
 
+    private func resizeExact(_ image: UIImage, targetSize: CGSize) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
@@ -148,18 +350,23 @@ actor MIGANInpainter {
         }
     }
 
-    private func composite(aiResult: UIImage, onto original: UIImage, strokes: [EraseStroke]) -> UIImage {
-        let size = original.size
+    private func compositeCrop(
+        aiCropResult: UIImage,
+        onto original: UIImage,
+        cropRect: CGRect,
+        strokes: [EraseStroke]
+    ) -> UIImage {
+        let fullSize = original.size
+        let cropSize = cropRect.size
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = false
 
-        let feather = max(4.0, min(14.0, size.width * 0.004))
+        let feather = max(4.0, min(14.0, fullSize.width * 0.004))
 
-        // Tạo mask alpha có viền mờ tự nhiên ở kích thước ảnh gốc
-        let alphaMask = UIGraphicsImageRenderer(size: size, format: format).image { context in
+        let alphaMask = UIGraphicsImageRenderer(size: cropSize, format: format).image { context in
             let cgCtx = context.cgContext
-            cgCtx.clear(CGRect(origin: .zero, size: size))
+            cgCtx.clear(CGRect(origin: .zero, size: cropSize))
             cgCtx.setShadow(offset: .zero, blur: feather, color: UIColor.black.cgColor)
             cgCtx.setStrokeColor(UIColor.black.cgColor)
             cgCtx.setFillColor(UIColor.black.cgColor)
@@ -168,12 +375,12 @@ actor MIGANInpainter {
 
             for stroke in strokes {
                 guard !stroke.normalizedPoints.isEmpty else { continue }
-                let lineWidth = max(4.0, stroke.normalizedLineWidth * size.width * 1.15)
+                let lineWidth = max(4.0, stroke.normalizedLineWidth * fullSize.width * 1.15)
                 cgCtx.setLineWidth(lineWidth)
 
                 let first = CGPoint(
-                    x: stroke.normalizedPoints[0].x * size.width,
-                    y: stroke.normalizedPoints[0].y * size.height
+                    x: stroke.normalizedPoints[0].x * fullSize.width - cropRect.minX,
+                    y: stroke.normalizedPoints[0].y * fullSize.height - cropRect.minY
                 )
 
                 if stroke.normalizedPoints.count == 1 {
@@ -189,8 +396,8 @@ actor MIGANInpainter {
                     cgCtx.move(to: first)
                     for pt in stroke.normalizedPoints.dropFirst() {
                         cgCtx.addLine(to: CGPoint(
-                            x: pt.x * size.width,
-                            y: pt.y * size.height
+                            x: pt.x * fullSize.width - cropRect.minX,
+                            y: pt.y * fullSize.height - cropRect.minY
                         ))
                     }
                     cgCtx.strokePath()
@@ -198,36 +405,35 @@ actor MIGANInpainter {
             }
         }
 
-        // Lọc lấy đúng phần ảnh AI bên trong vùng nét tô
-        let maskedAI = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            alphaMask.draw(in: CGRect(origin: .zero, size: size))
-            aiResult.draw(in: CGRect(origin: .zero, size: size), blendMode: .sourceIn, alpha: 1.0)
+        let maskedCropAI = UIGraphicsImageRenderer(size: cropSize, format: format).image { _ in
+            alphaMask.draw(in: CGRect(origin: .zero, size: cropSize))
+            aiCropResult.draw(in: CGRect(origin: .zero, size: cropSize), blendMode: .sourceIn, alpha: 1.0)
         }
 
-        // Dán đè lên ảnh gốc 12 MP
         let opaqueFormat = UIGraphicsImageRendererFormat()
         opaqueFormat.scale = 1.0
         opaqueFormat.opaque = true
 
-        return UIGraphicsImageRenderer(size: size, format: opaqueFormat).image { _ in
-            original.draw(in: CGRect(origin: .zero, size: size))
-            maskedAI.draw(in: CGRect(origin: .zero, size: size))
+        return UIGraphicsImageRenderer(size: fullSize, format: opaqueFormat).image { _ in
+            original.draw(in: CGRect(origin: .zero, size: fullSize))
+            maskedCropAI.draw(in: cropRect)
         }
     }
 
-    private func renderMaskImage(width: Int, height: Int, strokes: [EraseStroke]) -> UIImage {
+    // MI-GAN mask: nền Trắng (255 = giữ), nét Đen (0 = xóa)
+    private func renderMIGANMaskImage(width: Int, height: Int, strokes: [EraseStroke]) -> UIImage {
         let size = CGSize(width: width, height: height)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
 
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { context in
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
             let cgCtx = context.cgContext
             cgCtx.setFillColor(UIColor.white.cgColor)
             cgCtx.fill(CGRect(origin: .zero, size: size))
 
             cgCtx.setStrokeColor(UIColor.black.cgColor)
+            cgCtx.setFillColor(UIColor.black.cgColor)
             cgCtx.setLineCap(.round)
             cgCtx.setLineJoin(.round)
 
@@ -248,7 +454,6 @@ actor MIGANInpainter {
                         width: lineWidth,
                         height: lineWidth
                     )
-                    cgCtx.setFillColor(UIColor.black.cgColor)
                     cgCtx.fillEllipse(in: dotRect)
                 } else {
                     cgCtx.beginPath()
@@ -265,6 +470,67 @@ actor MIGANInpainter {
         }
     }
 
+    // LaMa mask: nền Đen (0.0 = giữ), nét Trắng (1.0 = xóa)
+    private func renderLaMaMaskImage(
+        targetSide: Int,
+        cropRect: CGRect,
+        fullImageSize: CGSize,
+        strokes: [EraseStroke]
+    ) -> UIImage {
+        let size = CGSize(width: targetSide, height: targetSide)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+
+        let scaleX = CGFloat(targetSide) / cropRect.width
+        let scaleY = CGFloat(targetSide) / cropRect.height
+        let avgScale = (scaleX + scaleY) / 2.0
+
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cgCtx = context.cgContext
+            cgCtx.setFillColor(UIColor.black.cgColor)
+            cgCtx.fill(CGRect(origin: .zero, size: size))
+
+            cgCtx.setStrokeColor(UIColor.white.cgColor)
+            cgCtx.setFillColor(UIColor.white.cgColor)
+            cgCtx.setLineCap(.round)
+            cgCtx.setLineJoin(.round)
+
+            for stroke in strokes {
+                guard !stroke.normalizedPoints.isEmpty else { continue }
+                let fullLineWidth = max(4.0, stroke.normalizedLineWidth * fullImageSize.width)
+                let lineWidth = max(2.0, fullLineWidth * avgScale)
+                cgCtx.setLineWidth(lineWidth)
+
+                let first = CGPoint(
+                    x: (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX,
+                    y: (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
+                )
+
+                if stroke.normalizedPoints.count == 1 {
+                    let dotRect = CGRect(
+                        x: first.x - lineWidth / 2,
+                        y: first.y - lineWidth / 2,
+                        width: lineWidth,
+                        height: lineWidth
+                    )
+                    cgCtx.fillEllipse(in: dotRect)
+                } else {
+                    cgCtx.beginPath()
+                    cgCtx.move(to: first)
+                    for pt in stroke.normalizedPoints.dropFirst() {
+                        cgCtx.addLine(to: CGPoint(
+                            x: (pt.x * fullImageSize.width - cropRect.minX) * scaleX,
+                            y: (pt.y * fullImageSize.height - cropRect.minY) * scaleY
+                        ))
+                    }
+                    cgCtx.strokePath()
+                }
+            }
+        }
+    }
+
+    // MARK: - Tensor Conversion
     private func extractRGBAPixels(from image: UIImage, width: Int, height: Int) throws -> [UInt8] {
         guard let cgImage = image.cgImage else {
             throw InpainterError.imageProcessingFailed
@@ -290,7 +556,7 @@ actor MIGANInpainter {
         return rgba
     }
 
-    private func makeNCHWRGBData(from image: UIImage, width: Int, height: Int) throws -> Data {
+    private func makeNCHWUInt8RGBData(from image: UIImage, width: Int, height: Int) throws -> Data {
         let rgba = try extractRGBAPixels(from: image, width: width, height: height)
         let pixelCount = width * height
         var nchw = [UInt8](repeating: 0, count: pixelCount * 3)
@@ -304,7 +570,7 @@ actor MIGANInpainter {
         return Data(nchw)
     }
 
-    private func makeMaskData(from maskImage: UIImage, width: Int, height: Int) throws -> Data {
+    private func makeUInt8MaskData(from maskImage: UIImage, width: Int, height: Int) throws -> Data {
         let rgba = try extractRGBAPixels(from: maskImage, width: width, height: height)
         let pixelCount = width * height
         var maskBytes = [UInt8](repeating: 255, count: pixelCount)
@@ -315,7 +581,32 @@ actor MIGANInpainter {
         return Data(maskBytes)
     }
 
-    private func makeUIImage(fromNCHWRGBData data: Data, width: Int, height: Int) throws -> UIImage {
+    private func makeNCHWFloatRGBData(from image: UIImage, width: Int, height: Int) throws -> Data {
+        let rgba = try extractRGBAPixels(from: image, width: width, height: height)
+        let pixelCount = width * height
+        var floats = [Float](repeating: 0, count: pixelCount * 3)
+
+        for i in 0..<pixelCount {
+            let base = i * 4
+            floats[i] = Float(rgba[base]) / 255.0
+            floats[pixelCount + i] = Float(rgba[base + 1]) / 255.0
+            floats[2 * pixelCount + i] = Float(rgba[base + 2]) / 255.0
+        }
+        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    private func makeFloatMaskData(from maskImage: UIImage, width: Int, height: Int) throws -> Data {
+        let rgba = try extractRGBAPixels(from: maskImage, width: width, height: height)
+        let pixelCount = width * height
+        var floats = [Float](repeating: 0, count: pixelCount)
+
+        for i in 0..<pixelCount {
+            floats[i] = rgba[i * 4] >= 128 ? 1.0 : 0.0
+        }
+        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    private func makeUIImage(fromNCHWUInt8Data data: Data, width: Int, height: Int) throws -> UIImage {
         let pixelCount = width * height
         guard data.count >= pixelCount * 3 else {
             throw InpainterError.inferenceFailed("Dữ liệu đầu ra không đủ kích thước.")
@@ -333,6 +624,34 @@ actor MIGANInpainter {
             }
         }
 
+        return try buildUIImage(fromRGBA: rgba, width: width, height: height)
+    }
+
+    private func makeUIImage(fromNCHWFloatData data: Data, width: Int, height: Int) throws -> UIImage {
+        let pixelCount = width * height
+        let expectedFloats = pixelCount * 3
+        guard data.count >= expectedFloats * MemoryLayout<Float>.size else {
+            throw InpainterError.inferenceFailed("Dữ liệu đầu ra LaMa không đủ kích thước.")
+        }
+
+        var floats = [Float](repeating: 0, count: expectedFloats)
+        _ = floats.withUnsafeMutableBytes { dst in
+            data.copyBytes(to: dst, count: expectedFloats * MemoryLayout<Float>.size)
+        }
+
+        var rgba = [UInt8](repeating: 255, count: pixelCount * 4)
+        for i in 0..<pixelCount {
+            let base = i * 4
+            rgba[base] = UInt8(min(max(floats[i], 0.0), 255.0))
+            rgba[base + 1] = UInt8(min(max(floats[pixelCount + i], 0.0), 255.0))
+            rgba[base + 2] = UInt8(min(max(floats[2 * pixelCount + i], 0.0), 255.0))
+            rgba[base + 3] = 255
+        }
+
+        return try buildUIImage(fromRGBA: rgba, width: width, height: height)
+    }
+
+    private func buildUIImage(fromRGBA rgba: [UInt8], width: Int, height: Int) throws -> UIImage {
         let outData = Data(rgba)
         guard let provider = CGDataProvider(data: outData as CFData) else {
             throw InpainterError.imageProcessingFailed
