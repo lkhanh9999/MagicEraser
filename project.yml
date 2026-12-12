@@ -19,6 +19,10 @@ targets:
         buildPhase: resources
       - path: Resources/lama_fp32.onnx
         buildPhase: resources
+      - path: Resources/mobile_sam_image_encoder.onnx
+        buildPhase: resources
+      - path: Resources/sam_mask_decoder_single.onnx
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
