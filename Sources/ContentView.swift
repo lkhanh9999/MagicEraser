@@ -76,6 +76,9 @@ struct ContentView: View {
                             },
                             onTapDetectObject: { normPoint in
                                 detectObject(at: normPoint)
+                            },
+                            onBoxDetectObject: { normBox in
+                                detectObject(in: normBox)
                             }
                         )
                         .allowsHitTesting(!isProcessing)
@@ -196,7 +199,7 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             Text("Chọn một bức ảnh để bắt đầu")
                 .font(.headline)
-            Text("Tự chạm nhận diện vật thể hoặc tô nét thủ công.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline.")
+            Text("Khoanh tròn vật thể kiểu S24 Ultra, chạm chọn hoặc tô nét.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -244,7 +247,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal)
                 case .objectTap:
-                    Text("Chạm vào vật thể trên ảnh để AI tự khoanh vùng")
+                    Text("Khoanh tròn hoặc chạm vào vật thể để AI tự tách vùng")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -436,7 +439,42 @@ struct ContentView: View {
                         undoStack.append(.objectMask)
                         clearRedoHistory()
                     } else {
-                        alertMessage = "Không tách được vật thể tại điểm này. Hãy thử chạm lại vào giữa vật thể hoặc chuyển sang Tô nét."
+                        alertMessage = "Không tách được vật thể tại điểm này. Hãy thử khoanh tròn quanh vật thể hoặc chuyển sang Tô nét."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    isProcessing = false
+                    alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func detectObject(in normBox: CGRect) {
+        guard let activeImage = currentImage, !isProcessing else { return }
+        let token = currentImageToken
+        let sessionOriginal = originalImage
+
+        processingMessage = "Đang khoanh vùng vật thể..."
+        isProcessing = true
+
+        Task {
+            do {
+                let detected = try await objectDetector.detectObject(
+                    in: activeImage,
+                    imageID: token,
+                    inNormalizedBox: normBox
+                )
+                await MainActor.run {
+                    isProcessing = false
+                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    if let detected {
+                        detectedMasks.append(detected)
+                        undoStack.append(.objectMask)
+                        clearRedoHistory()
+                    } else {
+                        alertMessage = "Không tách được vật thể trong vùng khoanh. Hãy thử khoanh gọn lại hoặc chuyển sang Tô nét."
                     }
                 }
             } catch {
