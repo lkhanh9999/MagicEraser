@@ -22,6 +22,81 @@ jobs:
           curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o Resources/migan_pipeline_v2.onnx
           ls -lh Resources/migan_pipeline_v2.onnx
 
+      - name: Setup Local ONNX Runtime Package
+        run: |
+          set -euo pipefail
+          mkdir -p Packages/OnnxRuntimeLocal
+
+          # 1. Tải onnxruntime.xcframework (1.20.0) từ NuGet chính thức của Microsoft
+          curl -fL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.0/microsoft.ml.onnxruntime.1.20.0.nupkg" -o /tmp/ort.nupkg
+          unzip -q -o /tmp/ort.nupkg "runtimes/ios/native/onnxruntime.xcframework.zip" -d /tmp/ort_pkg
+          unzip -q -o /tmp/ort_pkg/runtimes/ios/native/onnxruntime.xcframework.zip -d /tmp/ort_xcf
+
+          rm -rf Packages/OnnxRuntimeLocal/onnxruntime.xcframework
+          if [ -d "/tmp/ort_xcf/onnxruntime.xcframework" ]; then
+            mv /tmp/ort_xcf/onnxruntime.xcframework Packages/OnnxRuntimeLocal/onnxruntime.xcframework
+          else
+            mkdir -p Packages/OnnxRuntimeLocal/onnxruntime.xcframework
+            mv /tmp/ort_xcf/* Packages/OnnxRuntimeLocal/onnxruntime.xcframework/
+          fi
+
+          # 2. Lấy thư mục wrapper objectivec từ microsoft/onnxruntime tag v1.20.0
+          rm -rf /tmp/ort_src
+          git clone --depth 1 --filter=blob:none --sparse --branch v1.20.0 https://github.com/microsoft/onnxruntime.git /tmp/ort_src
+          git -C /tmp/ort_src sparse-checkout set objectivec
+          rm -rf Packages/OnnxRuntimeLocal/objectivec
+          cp -R /tmp/ort_src/objectivec Packages/OnnxRuntimeLocal/objectivec
+
+          # 3. Tạo Package.swift cho Local Swift Package
+          cat << 'EOF' > Packages/OnnxRuntimeLocal/Package.swift
+          // swift-tools-version: 5.6
+          import PackageDescription
+
+          let package = Package(
+              name: "onnxruntime",
+              platforms: [.iOS(.v13)],
+              products: [
+                  .library(
+                      name: "onnxruntime",
+                      type: .static,
+                      targets: ["OnnxRuntimeBindings"]
+                  )
+              ],
+              dependencies: [],
+              targets: [
+                  .target(
+                      name: "OnnxRuntimeBindings",
+                      dependencies: ["onnxruntime"],
+                      path: "objectivec",
+                      exclude: [
+                          "test",
+                          "docs",
+                          "ReadMe.md",
+                          "format_objc.sh",
+                          "ort_checkpoint.mm",
+                          "ort_checkpoint_internal.h",
+                          "ort_training_session_internal.h",
+                          "ort_training_session.mm",
+                          "include/ort_checkpoint.h",
+                          "include/ort_training_session.h",
+                          "include/onnxruntime_training.h"
+                      ],
+                      cxxSettings: [
+                          .define("SPM_BUILD")
+                      ]
+                  ),
+                  .binaryTarget(
+                      name: "onnxruntime",
+                      path: "onnxruntime.xcframework"
+                  )
+              ],
+              cxxLanguageStandard: .cxx17
+          )
+          EOF
+
+          rm -rf /tmp/ort.nupkg /tmp/ort_pkg /tmp/ort_xcf /tmp/ort_src
+          ls -la Packages/OnnxRuntimeLocal
+
       - name: Generate Xcode Project
         run: xcodegen generate
 
