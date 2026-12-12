@@ -4,26 +4,38 @@ import Photos
 import UniformTypeIdentifiers
 import ImageIO
 
+private enum MaskEditType {
+    case stroke
+    case objectMask
+}
+
 struct ContentView: View {
     @State private var selectedItem: PhotosPickerItem?
     @State private var originalImage: UIImage?
     @State private var imageHistory: [UIImage] = []
     @State private var historyIndex: Int = -1
+    @State private var currentImageToken: UUID = UUID()
 
     @State private var strokes: [EraseStroke] = []
     @State private var redoStrokes: [EraseStroke] = []
+    @State private var detectedMasks: [DetectedObjectMask] = []
+    @State private var redoDetectedMasks: [DetectedObjectMask] = []
+    @State private var undoStack: [MaskEditType] = []
+    @State private var redoStack: [MaskEditType] = []
 
     @State private var selectedModel: InpaintingModel = .migan
+    @State private var editorMode: EditorMode = .brush
     @State private var brushSizeRatio: CGFloat = 0.045
-    @State private var isZoomMode: Bool = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var showOriginalPreview: Bool = false
 
     @State private var isProcessing: Bool = false
+    @State private var processingMessage: String = ""
     @State private var alertMessage: String?
 
     private let inpainter = MIGANInpainter()
+    private let objectDetector = SAMObjectDetector()
     private let maxHistoryCount = 10
 
     private var currentImage: UIImage? {
@@ -31,12 +43,16 @@ struct ContentView: View {
         return imageHistory[historyIndex]
     }
 
+    private var hasAnyMask: Bool {
+        !strokes.isEmpty || !detectedMasks.isEmpty
+    }
+
     private var canUndo: Bool {
-        !strokes.isEmpty || historyIndex > 0
+        !undoStack.isEmpty || historyIndex > 0
     }
 
     private var canRedo: Bool {
-        !redoStrokes.isEmpty || historyIndex < imageHistory.count - 1
+        !redoStack.isEmpty || historyIndex < imageHistory.count - 1
     }
 
     var body: some View {
@@ -47,11 +63,19 @@ struct ContentView: View {
                         MaskCanvasView(
                             image: showOriginalPreview ? (originalImage ?? activeImage) : activeImage,
                             strokes: $strokes,
-                            redoStrokes: $redoStrokes,
+                            detectedMasks: detectedMasks,
                             brushSizeRatio: brushSizeRatio,
-                            isZoomMode: isZoomMode,
+                            editorMode: editorMode,
                             zoomScale: $zoomScale,
-                            panOffset: $panOffset
+                            panOffset: $panOffset,
+                            onCommitStroke: { finishedStroke in
+                                strokes.append(finishedStroke)
+                                undoStack.append(.stroke)
+                                clearRedoHistory()
+                            },
+                            onTapDetectObject: { normPoint in
+                                detectObject(at: normPoint)
+                            }
                         )
                         .allowsHitTesting(!isProcessing)
 
@@ -61,7 +85,7 @@ struct ContentView: View {
                                 ProgressView()
                                     .tint(.white)
                                     .scaleEffect(1.3)
-                                Text("\(selectedModel.shortName) đang xóa vật thể...")
+                                Text(processingMessage)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundColor(.white)
                             }
@@ -171,7 +195,7 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             Text("Chọn một bức ảnh để bắt đầu")
                 .font(.headline)
-            Text("Tô lên vật thể hoặc logo bạn muốn xóa.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline trên iPhone.")
+            Text("Tự chạm nhận diện vật thể hoặc tô nét thủ công.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -199,30 +223,41 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal)
 
-            HStack(spacing: 12) {
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 8))
-                Slider(value: $brushSizeRatio, in: 0.01...0.12)
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 20))
+            Picker("Chế độ", selection: $editorMode) {
+                ForEach(EditorMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
             }
+            .pickerStyle(.segmented)
             .padding(.horizontal)
 
-            HStack(spacing: 12) {
-                Button {
-                    isZoomMode.toggle()
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: isZoomMode ? "magnifyingglass" : "paintbrush.pointed")
-                            .font(.system(size: 16))
-                        Text(isZoomMode ? "Zoom" : "Tô nét")
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .fixedSize()
+            Group {
+                switch editorMode {
+                case .brush:
+                    HStack(spacing: 12) {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 8))
+                        Slider(value: $brushSizeRatio, in: 0.01...0.12)
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 20))
                     }
+                    .padding(.horizontal)
+                case .objectTap:
+                    Text("Chạm vào vật thể trên ảnh để AI tự khoanh vùng")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                case .zoom:
+                    Text("Kéo 1 ngón để di chuyển • Chụm 2 ngón để phóng to")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                 }
-                .foregroundStyle(isZoomMode ? .orange : .blue)
+            }
 
+            HStack(spacing: 12) {
                 Button {
                     undoAction()
                 } label: {
@@ -252,19 +287,18 @@ struct ContentView: View {
                 .disabled(!canRedo)
 
                 Button {
-                    strokes.removeAll()
-                    redoStrokes.removeAll()
+                    clearAllSelections()
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: "trash")
                             .font(.system(size: 16))
-                        Text("Xóa nét")
+                        Text("Xóa vùng")
                             .font(.caption2)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
                 }
-                .disabled(strokes.isEmpty)
+                .disabled(!hasAnyMask)
 
                 Spacer(minLength: 4)
 
@@ -277,10 +311,10 @@ struct ContentView: View {
                         .fixedSize()
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(strokes.isEmpty ? Color.gray.opacity(0.4) : Color.blue, in: Capsule())
+                        .background(hasAnyMask ? Color.blue : Color.gray.opacity(0.4), in: Capsule())
                         .foregroundColor(.white)
                 }
-                .disabled(strokes.isEmpty || isProcessing)
+                .disabled(!hasAnyMask || isProcessing)
             }
             .padding(.horizontal)
         }
@@ -301,15 +335,16 @@ struct ContentView: View {
                     return
                 }
 
+                await objectDetector.invalidateCache()
                 await MainActor.run {
                     originalImage = uiImage
                     imageHistory = [uiImage]
                     historyIndex = 0
-                    strokes.removeAll()
-                    redoStrokes.removeAll()
+                    currentImageToken = UUID()
+                    clearAllSelections()
                     zoomScale = 1.0
                     panOffset = .zero
-                    isZoomMode = false
+                    editorMode = .brush
                     showOriginalPreview = false
                 }
             } catch {
@@ -320,36 +355,111 @@ struct ContentView: View {
         }
     }
 
+    private func clearRedoHistory() {
+        redoStrokes.removeAll()
+        redoDetectedMasks.removeAll()
+        redoStack.removeAll()
+    }
+
+    private func clearAllSelections() {
+        strokes.removeAll()
+        detectedMasks.removeAll()
+        undoStack.removeAll()
+        clearRedoHistory()
+    }
+
     private func undoAction() {
-        if !strokes.isEmpty {
-            let last = strokes.removeLast()
-            redoStrokes.append(last)
+        if let lastType = undoStack.popLast() {
+            switch lastType {
+            case .stroke:
+                if let lastStroke = strokes.popLast() {
+                    redoStrokes.append(lastStroke)
+                    redoStack.append(.stroke)
+                }
+            case .objectMask:
+                if let lastMask = detectedMasks.popLast() {
+                    redoDetectedMasks.append(lastMask)
+                    redoStack.append(.objectMask)
+                }
+            }
         } else if historyIndex > 0 {
             historyIndex -= 1
+            currentImageToken = UUID()
         }
     }
 
     private func redoAction() {
-        if !redoStrokes.isEmpty {
-            let stroke = redoStrokes.removeLast()
-            strokes.append(stroke)
+        if let nextType = redoStack.popLast() {
+            switch nextType {
+            case .stroke:
+                if let stroke = redoStrokes.popLast() {
+                    strokes.append(stroke)
+                    undoStack.append(.stroke)
+                }
+            case .objectMask:
+                if let mask = redoDetectedMasks.popLast() {
+                    detectedMasks.append(mask)
+                    undoStack.append(.objectMask)
+                }
+            }
         } else if historyIndex < imageHistory.count - 1 {
             historyIndex += 1
+            currentImageToken = UUID()
         }
     }
 
-    private func runErase() {
-        guard let activeImage = currentImage, !strokes.isEmpty else { return }
-        let strokesToApply = strokes
+    private func detectObject(at normPoint: CGPoint) {
+        guard let activeImage = currentImage, !isProcessing else { return }
+        let token = currentImageToken
         let sessionOriginal = originalImage
-        let modelToUse = selectedModel
+
+        processingMessage = "Đang nhận diện vật thể..."
         isProcessing = true
 
         Task {
             do {
+                let detected = try await objectDetector.detectObject(
+                    in: activeImage,
+                    imageID: token,
+                    atNormalizedPoint: normPoint
+                )
+                await MainActor.run {
+                    isProcessing = false
+                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    if let detected {
+                        detectedMasks.append(detected)
+                        undoStack.append(.objectMask)
+                        clearRedoHistory()
+                    } else {
+                        alertMessage = "Không tách được vật thể tại điểm này. Hãy thử chạm lại vào giữa vật thể hoặc chuyển sang Tô nét."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    isProcessing = false
+                    alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func runErase() {
+        guard let activeImage = currentImage, hasAnyMask else { return }
+        let strokesToApply = strokes
+        let masksToApply = detectedMasks
+        let sessionOriginal = originalImage
+        let modelToUse = selectedModel
+
+        processingMessage = "\(modelToUse.shortName) đang xóa vật thể..."
+        isProcessing = true
+
+        Task {
+            do {
+                await objectDetector.releaseSessions()
                 let result = try await inpainter.inpaint(
                     image: activeImage,
                     strokes: strokesToApply,
+                    objectMasks: masksToApply,
                     model: modelToUse
                 )
                 await MainActor.run {
@@ -365,8 +475,8 @@ struct ContentView: View {
                         imageHistory.removeFirst()
                     }
                     historyIndex = imageHistory.count - 1
-                    strokes.removeAll()
-                    redoStrokes.removeAll()
+                    currentImageToken = UUID()
+                    clearAllSelections()
                     isProcessing = false
                 }
             } catch {
