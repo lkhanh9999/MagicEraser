@@ -16,11 +16,12 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Download MI-GAN ONNX Model
+      - name: Download AI ONNX Models
         run: |
           mkdir -p Resources
           curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o Resources/migan_pipeline_v2.onnx
-          ls -lh Resources/migan_pipeline_v2.onnx
+          curl -fL "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" -o Resources/lama_fp32.onnx
+          ls -lh Resources/
 
       - name: Setup App Icon (Assets.xcassets)
         run: |
@@ -93,7 +94,6 @@ jobs:
               ctx.closePath()
           }
 
-          // 1. Nền gradient sâu hiện đại
           if let bgGrad = CGGradient(
               colorsSpace: colorSpace,
               colors: [
@@ -111,7 +111,6 @@ jobs:
               )
           }
 
-          // 2. Hào quang sáng dịu phía sau biểu tượng
           if let glowGrad = CGGradient(
               colorsSpace: colorSpace,
               colors: [
@@ -131,7 +130,6 @@ jobs:
               )
           }
 
-          // 3. Thẻ ảnh bo góc nằm nghiêng nhẹ
           ctx.saveGState()
           ctx.translateBy(x: 455, y: 455)
           ctx.rotate(by: -0.10)
@@ -157,7 +155,6 @@ jobs:
               ctx.drawLinearGradient(cardGrad, start: CGPoint(x: -245, y: 245), end: CGPoint(x: 245, y: -245), options: [])
           }
 
-          // Hình núi & mặt trời tối giản trong thẻ ảnh
           ctx.setFillColor(color(255, 255, 255, 0.32))
           ctx.beginPath()
           ctx.move(to: CGPoint(x: -245, y: -245))
@@ -173,7 +170,6 @@ jobs:
           ctx.setFillColor(color(253, 224, 71, 0.85))
           ctx.fillEllipse(in: CGRect(x: -165, y: 80, width: 78, height: 78))
 
-          // Viền sáng mảnh của thẻ ảnh
           ctx.addPath(cardPath)
           ctx.setStrokeColor(color(255, 255, 255, 0.45))
           ctx.setLineWidth(6)
@@ -181,7 +177,6 @@ jobs:
           ctx.restoreGState()
           ctx.restoreGState()
 
-          // 4. Vệt sáng phép thuật quét ngang
           ctx.saveGState()
           ctx.setShadow(offset: .zero, blur: 24, color: color(56, 189, 248, 0.9))
           ctx.setStrokeColor(color(186, 230, 253, 0.9))
@@ -193,7 +188,6 @@ jobs:
           ctx.strokePath()
           ctx.restoreGState()
 
-          // 5. Cục tẩy 3D 2 tông màu (hồng san hô - trắng ngọc)
           ctx.saveGState()
           ctx.translateBy(x: 575, y: 545)
           ctx.rotate(by: 0.68)
@@ -214,7 +208,6 @@ jobs:
           ctx.addPath(eraserPath)
           ctx.clip()
 
-          // Nửa đầu tẩy màu trắng ngọc
           if let whiteGrad = CGGradient(
               colorsSpace: colorSpace,
               colors: [color(255, 255, 255), color(203, 213, 225)] as CFArray,
@@ -223,7 +216,6 @@ jobs:
               ctx.drawLinearGradient(whiteGrad, start: CGPoint(x: 0, y: eraserH / 2), end: CGPoint(x: 0, y: -eraserH / 2), options: [])
           }
 
-          // Nửa thân cầm màu hồng san hô -> tím rực
           let gripRect = CGRect(x: -10, y: -eraserH / 2, width: eraserW / 2 + 20, height: eraserH)
           ctx.saveGState()
           ctx.clip(to: gripRect)
@@ -236,11 +228,9 @@ jobs:
           }
           ctx.restoreGState()
 
-          // Đường phân cách mảnh
           ctx.setFillColor(color(255, 255, 255, 0.45))
           ctx.fill(CGRect(x: -10, y: -eraserH / 2, width: 6, height: eraserH))
 
-          // Viền highlight 3D
           ctx.addPath(eraserPath)
           ctx.setStrokeColor(color(255, 255, 255, 0.65))
           ctx.setLineWidth(6)
@@ -248,7 +238,6 @@ jobs:
           ctx.restoreGState()
           ctx.restoreGState()
 
-          // 6. Các tia lấp lánh 4 cánh (Sparkles)
           ctx.saveGState()
           ctx.setShadow(offset: .zero, blur: 18, color: color(255, 255, 255, 0.95))
           ctx.setFillColor(color(255, 255, 255))
@@ -275,7 +264,6 @@ jobs:
           if !CGImageDestinationFinalize(dest) {
               fatalError("Failed to write AppIcon.png")
           }
-          print("Generated AppIcon.png successfully")
           EOF
             swift /tmp/gen_icon.swift
             rm -f /tmp/gen_icon.swift
@@ -288,7 +276,6 @@ jobs:
           set -euo pipefail
           mkdir -p Packages/OnnxRuntimeLocal
 
-          # 1. Tải onnxruntime.xcframework (1.20.0) từ NuGet chính thức của Microsoft
           curl -fL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.0/microsoft.ml.onnxruntime.1.20.0.nupkg" -o /tmp/ort.nupkg
           unzip -q -o /tmp/ort.nupkg "runtimes/ios/native/onnxruntime.xcframework.zip" -d /tmp/ort_pkg
           unzip -q -o /tmp/ort_pkg/runtimes/ios/native/onnxruntime.xcframework.zip -d /tmp/ort_xcf
@@ -301,14 +288,12 @@ jobs:
             mv /tmp/ort_xcf/* Packages/OnnxRuntimeLocal/onnxruntime.xcframework/
           fi
 
-          # 2. Lấy thư mục wrapper objectivec từ microsoft/onnxruntime tag v1.20.0
           rm -rf /tmp/ort_src
           git clone --depth 1 --filter=blob:none --sparse --branch v1.20.0 https://github.com/microsoft/onnxruntime.git /tmp/ort_src
           git -C /tmp/ort_src sparse-checkout set objectivec
           rm -rf Packages/OnnxRuntimeLocal/objectivec
           cp -R /tmp/ort_src/objectivec Packages/OnnxRuntimeLocal/objectivec
 
-          # 3. Tạo Package.swift cho Local Swift Package
           cat << 'EOF' > Packages/OnnxRuntimeLocal/Package.swift
           // swift-tools-version: 5.6
           import PackageDescription
