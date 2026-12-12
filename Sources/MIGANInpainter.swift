@@ -52,7 +52,7 @@ enum InpainterError: LocalizedError {
     }
 }
 
-// MARK: - MobileSAM (Nhận diện & tách vật thể khi chạm)
+// MARK: - MobileSAM (Hỗ trợ cả Chạm điểm & Khoanh tròn kiểu S24 Ultra)
 actor SAMObjectDetector {
     private var env: ORTEnv?
     private var decoderSession: ORTSession?
@@ -145,13 +145,58 @@ actor SAMObjectDetector {
         return (embData, encW, encH)
     }
 
+    // Chạm 1 điểm (label = 1)
     func detectObject(
         in image: UIImage,
         imageID: UUID,
         atNormalizedPoint normPoint: CGPoint
     ) async throws -> DetectedObjectMask? {
         let (embData, encW, encH) = try ensureEmbeddings(for: image, imageID: imageID)
+        let ptX = Float(min(max(normPoint.x, 0), 1) * CGFloat(encW))
+        let ptY = Float(min(max(normPoint.y, 0), 1) * CGFloat(encH))
+
+        return try decodeMask(
+            embData: embData,
+            encW: encW,
+            encH: encH,
+            coords: [ptX, ptY],
+            labels: [1.0]
+        )
+    }
+
+    // Khoanh tròn -> Box prompt (label 2 = góc trên-trái, label 3 = góc dưới-phải)
+    func detectObject(
+        in image: UIImage,
+        imageID: UUID,
+        inNormalizedBox normBox: CGRect
+    ) async throws -> DetectedObjectMask? {
+        let (embData, encW, encH) = try ensureEmbeddings(for: image, imageID: imageID)
+        let maxW = Float(encW)
+        let maxH = Float(encH)
+
+        let x1 = min(max(Float(normBox.minX) * maxW, 0), maxW - 4)
+        let y1 = min(max(Float(normBox.minY) * maxH, 0), maxH - 4)
+        let x2 = min(max(Float(normBox.maxX) * maxW, x1 + 4), maxW)
+        let y2 = min(max(Float(normBox.maxY) * maxH, y1 + 4), maxH)
+
+        return try decodeMask(
+            embData: embData,
+            encW: encW,
+            encH: encH,
+            coords: [x1, y1, x2, y2],
+            labels: [2.0, 3.0]
+        )
+    }
+
+    private func decodeMask(
+        embData: Data,
+        encW: Int,
+        encH: Int,
+        coords: [Float],
+        labels: [Float]
+    ) throws -> DetectedObjectMask? {
         let decoder = try getDecoderSession()
+        let pointCount = labels.count
 
         let embTensor = try ORTValue(
             tensorData: NSMutableData(data: embData),
@@ -159,18 +204,16 @@ actor SAMObjectDetector {
             shape: [1, 256, 64, 64]
         )
 
-        let ptX = Float(min(max(normPoint.x, 0), 1) * CGFloat(encW))
-        let ptY = Float(min(max(normPoint.y, 0), 1) * CGFloat(encH))
         let coordsTensor = try ORTValue(
-            tensorData: NSMutableData(data: floatsToData([ptX, ptY])),
+            tensorData: NSMutableData(data: floatsToData(coords)),
             elementType: .float,
-            shape: [1, 1, 2]
+            shape: [1, NSNumber(value: pointCount), 2]
         )
 
         let labelsTensor = try ORTValue(
-            tensorData: NSMutableData(data: floatsToData([1.0])),
+            tensorData: NSMutableData(data: floatsToData(labels)),
             elementType: .float,
-            shape: [1, 1]
+            shape: [1, NSNumber(value: pointCount)]
         )
 
         let zeroMaskInput = Data(count: 256 * 256 * MemoryLayout<Float>.size)
@@ -440,7 +483,6 @@ actor MIGANInpainter {
             throw InpainterError.imageProcessingFailed
         }
 
-        // Vẽ mask trắng (255 = xóa) trên nền đen (0 = giữ) rồi dilate để ăn hết viền bóng/mờ
         let rawMaskImage = renderUnifiedEraseMask(
             size: CGSize(width: width, height: height),
             cropRect: CGRect(x: 0, y: 0, width: width, height: height),
@@ -461,7 +503,6 @@ actor MIGANInpainter {
             : max(6, Int(round(CGFloat(width) * 0.012)))
         let dilatedErase = dilateMaskBytes(eraseFlags, width: width, height: height, radius: dilateRadius)
 
-        // MI-GAN quy ước: 0 = xóa, 255 = giữ
         var miganMaskBytes = [UInt8](repeating: 255, count: pixelCount)
         for i in 0..<pixelCount {
             miganMaskBytes[i] = dilatedErase[i] > 0 ? 0 : 255
@@ -543,11 +584,9 @@ actor MIGANInpainter {
         let pixelCount = modelSide * modelSide
         var eraseFlags = [UInt8](repeating: 0, count: pixelCount)
         for i in 0..<pixelCount {
-            // Mọi pixel > 0 (kể cả viền chống răng cưa) đều tính là vùng xóa để tránh loang màu viền
             if rawRGBA[i * 4] > 0 { eraseFlags[i] = 255 }
         }
 
-        // Nới rộng vùng xóa (~12px với ảnh chạm chọn, ~4px với nét tô tay)
         let dilateRadius = objectMasks.isEmpty ? 4 : 12
         let dilatedErase = dilateMaskBytes(eraseFlags, width: modelSide, height: modelSide, radius: dilateRadius)
 
