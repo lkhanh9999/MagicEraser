@@ -10,7 +10,7 @@ enum EditorMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .brush: return "Tô nét"
-        case .objectTap: return "Chạm chọn"
+        case .objectTap: return "Khoanh / Chạm"
         case .zoom: return "Zoom"
         }
     }
@@ -26,8 +26,10 @@ struct MaskCanvasView: View {
     @Binding var panOffset: CGSize
     let onCommitStroke: (EraseStroke) -> Void
     let onTapDetectObject: (CGPoint) -> Void
+    let onBoxDetectObject: (CGRect) -> Void
 
     @State private var currentStroke: EraseStroke?
+    @State private var lassoPoints: [CGPoint] = []
     @State private var activeTouchNormPoint: CGPoint?
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var lastPanOffset: CGSize = .zero
@@ -59,6 +61,10 @@ struct MaskCanvasView: View {
                         let allStrokes = strokes + (currentStroke.map { [$0] } ?? [])
                         for stroke in allStrokes {
                             drawStroke(stroke, in: &context, canvasSize: size)
+                        }
+
+                        if lassoPoints.count > 1 {
+                            drawGlowingLasso(points: lassoPoints, in: &context, canvasSize: size)
                         }
                     }
                     .frame(width: fittedSize.width, height: fittedSize.height)
@@ -102,6 +108,9 @@ struct MaskCanvasView: View {
                 if newMode != .brush {
                     activeTouchNormPoint = nil
                     currentStroke = nil
+                }
+                if newMode != .objectTap {
+                    lassoPoints.removeAll()
                 }
             }
         }
@@ -185,6 +194,29 @@ struct MaskCanvasView: View {
         .position(x: posX, y: posY)
     }
 
+    private func drawGlowingLasso(points: [CGPoint], in context: inout GraphicsContext, canvasSize: CGSize) {
+        guard points.count > 1 else { return }
+        var path = Path()
+        path.move(to: CGPoint(x: points[0].x * canvasSize.width, y: points[0].y * canvasSize.height))
+        for pt in points.dropFirst() {
+            path.addLine(to: CGPoint(x: pt.x * canvasSize.width, y: pt.y * canvasSize.height))
+        }
+
+        let glowWidth = max(7.0, 10.0 / max(1.0, zoomScale))
+        let coreWidth = max(2.5, 3.5 / max(1.0, zoomScale))
+
+        context.stroke(
+            path,
+            with: .color(Color.cyan.opacity(0.45)),
+            style: StrokeStyle(lineWidth: glowWidth, lineCap: .round, lineJoin: .round)
+        )
+        context.stroke(
+            path,
+            with: .color(Color.white.opacity(0.95)),
+            style: StrokeStyle(lineWidth: coreWidth, lineCap: .round, lineJoin: .round)
+        )
+    }
+
     private func drawStroke(_ stroke: EraseStroke, in context: inout GraphicsContext, canvasSize: CGSize) {
         guard !stroke.normalizedPoints.isEmpty else { return }
         let lineWidth = max(4, stroke.normalizedLineWidth * canvasSize.width)
@@ -236,12 +268,15 @@ struct MaskCanvasView: View {
                     } else {
                         currentStroke?.normalizedPoints.append(pt)
                     }
+                } else if editorMode == .objectTap {
+                    lassoPoints.append(pt)
                 }
             }
             .onEnded { value in
                 activeTouchNormPoint = nil
                 guard canvasSize.width > 0, canvasSize.height > 0 else {
                     currentStroke = nil
+                    lassoPoints.removeAll()
                     return
                 }
 
@@ -251,11 +286,38 @@ struct MaskCanvasView: View {
                     }
                     currentStroke = nil
                 } else if editorMode == .objectTap {
-                    let dist = hypot(value.translation.width, value.translation.height)
-                    if dist < 16 {
-                        let normX = min(max(value.location.x / canvasSize.width, 0), 1)
-                        let normY = min(max(value.location.y / canvasSize.height, 0), 1)
-                        onTapDetectObject(CGPoint(x: normX, y: normY))
+                    let drawn = lassoPoints
+                    lassoPoints.removeAll()
+
+                    let normX = min(max(value.location.x / canvasSize.width, 0), 1)
+                    let normY = min(max(value.location.y / canvasSize.height, 0), 1)
+                    let endPt = CGPoint(x: normX, y: normY)
+
+                    guard !drawn.isEmpty else {
+                        onTapDetectObject(endPt)
+                        return
+                    }
+
+                    let xs = drawn.map(\.x)
+                    let ys = drawn.map(\.y)
+                    let minX = xs.min() ?? normX
+                    let maxX = xs.max() ?? normX
+                    let minY = ys.min() ?? normY
+                    let maxY = ys.max() ?? normY
+
+                    let boxW = (maxX - minX) * canvasSize.width * zoomScale
+                    let boxH = (maxY - minY) * canvasSize.height * zoomScale
+
+                    if max(boxW, boxH) >= 22 {
+                        let box = CGRect(
+                            x: minX,
+                            y: minY,
+                            width: max(0.01, maxX - minX),
+                            height: max(0.01, maxY - minY)
+                        )
+                        onBoxDetectObject(box)
+                    } else {
+                        onTapDetectObject(endPt)
                     }
                 }
             }
