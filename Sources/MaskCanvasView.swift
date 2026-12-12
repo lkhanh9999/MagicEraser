@@ -1,13 +1,31 @@
 import SwiftUI
 
+enum EditorMode: String, CaseIterable, Identifiable {
+    case brush
+    case objectTap
+    case zoom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .brush: return "Tô nét"
+        case .objectTap: return "Chạm chọn"
+        case .zoom: return "Zoom"
+        }
+    }
+}
+
 struct MaskCanvasView: View {
     let image: UIImage
     @Binding var strokes: [EraseStroke]
-    @Binding var redoStrokes: [EraseStroke]
+    let detectedMasks: [DetectedObjectMask]
     let brushSizeRatio: CGFloat
-    let isZoomMode: Bool
+    let editorMode: EditorMode
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
+    let onCommitStroke: (EraseStroke) -> Void
+    let onTapDetectObject: (CGPoint) -> Void
 
     @State private var currentStroke: EraseStroke?
     @State private var activeTouchNormPoint: CGPoint?
@@ -28,6 +46,15 @@ struct MaskCanvasView: View {
                         .resizable()
                         .frame(width: fittedSize.width, height: fittedSize.height)
 
+                    ForEach(detectedMasks) { item in
+                        Image(uiImage: item.maskImage)
+                            .renderingMode(.template)
+                            .resizable()
+                            .frame(width: fittedSize.width, height: fittedSize.height)
+                            .foregroundStyle(Color.red.opacity(0.55))
+                            .allowsHitTesting(false)
+                    }
+
                     Canvas { context, size in
                         let allStrokes = strokes + (currentStroke.map { [$0] } ?? [])
                         for stroke in allStrokes {
@@ -38,11 +65,16 @@ struct MaskCanvasView: View {
                     .allowsHitTesting(false)
                 }
                 .contentShape(Rectangle())
-                .gesture(drawGesture(canvasSize: fittedSize), including: isZoomMode ? .none : .all)
+                .gesture(
+                    canvasTouchGesture(canvasSize: fittedSize),
+                    including: editorMode == .zoom ? .none : .all
+                )
                 .scaleEffect(zoomScale)
                 .offset(panOffset)
 
-                if !isZoomMode, let normPt = activeTouchNormPoint, fittedSize.width > 0, fittedSize.height > 0 {
+                if editorMode == .brush,
+                   let normPt = activeTouchNormPoint,
+                   fittedSize.width > 0, fittedSize.height > 0 {
                     loupeOverlay(
                         normPoint: normPt,
                         fittedSize: fittedSize,
@@ -52,7 +84,7 @@ struct MaskCanvasView: View {
                 }
             }
             .contentShape(Rectangle())
-            .gesture(panGesture(), including: isZoomMode ? .gesture : .subviews)
+            .gesture(panGesture(), including: editorMode == .zoom ? .gesture : .subviews)
             .simultaneousGesture(magnifyGesture())
             .clipped()
             .onChange(of: zoomScale) { newValue in
@@ -66,8 +98,8 @@ struct MaskCanvasView: View {
                     lastPanOffset = .zero
                 }
             }
-            .onChange(of: isZoomMode) { zoomActive in
-                if zoomActive {
+            .onChange(of: editorMode) { newMode in
+                if newMode != .brush {
                     activeTouchNormPoint = nil
                     currentStroke = nil
                 }
@@ -80,7 +112,6 @@ struct MaskCanvasView: View {
         let localX = normPoint.x * fittedSize.width
         let localY = normPoint.y * fittedSize.height
 
-        // Quy đổi vị trí đầu ngón tay ra tọa độ màn hình hiện tại
         let screenX = containerSize.width / 2 + (localX - fittedSize.width / 2) * zoomScale + panOffset.width
         let screenY = containerSize.height / 2 + (localY - fittedSize.height / 2) * zoomScale + panOffset.height
 
@@ -88,7 +119,6 @@ struct MaskCanvasView: View {
         let loupeScale = max(2.4, zoomScale * 1.8)
         let cursorDiameter = max(6, brushSizeRatio * fittedSize.width) * loupeScale
 
-        // Nếu ngón tay ở vùng cao, đưa kính lúp sang góc đối diện; ngược lại đặt ngay phía trên ngón tay
         let isNearTop = screenY < 175
         let posX: CGFloat = {
             if isNearTop {
@@ -109,6 +139,14 @@ struct MaskCanvasView: View {
                     .resizable()
                     .frame(width: fittedSize.width, height: fittedSize.height)
 
+                ForEach(detectedMasks) { item in
+                    Image(uiImage: item.maskImage)
+                        .renderingMode(.template)
+                        .resizable()
+                        .frame(width: fittedSize.width, height: fittedSize.height)
+                        .foregroundStyle(Color.red.opacity(0.55))
+                }
+
                 Canvas { context, size in
                     let allStrokes = strokes + (currentStroke.map { [$0] } ?? [])
                     for stroke in allStrokes {
@@ -123,7 +161,6 @@ struct MaskCanvasView: View {
             )
             .scaleEffect(loupeScale)
 
-            // Vòng tròn kích thước đầu cọ ngay tại tâm kính lúp
             Circle()
                 .fill(Color.red.opacity(0.18))
                 .overlay(
@@ -133,7 +170,6 @@ struct MaskCanvasView: View {
                 )
                 .frame(width: cursorDiameter, height: cursorDiameter)
 
-            // Tâm con trỏ (+) giúp căn chính xác từng điểm ảnh
             Image(systemName: "plus")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(.white)
@@ -182,42 +218,53 @@ struct MaskCanvasView: View {
         }
     }
 
-    private func drawGesture(canvasSize: CGSize) -> some Gesture {
+    private func canvasTouchGesture(canvasSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                guard !isZoomMode, canvasSize.width > 0, canvasSize.height > 0 else { return }
+                guard canvasSize.width > 0, canvasSize.height > 0 else { return }
                 let normX = min(max(value.location.x / canvasSize.width, 0), 1)
                 let normY = min(max(value.location.y / canvasSize.height, 0), 1)
                 let pt = CGPoint(x: normX, y: normY)
-                activeTouchNormPoint = pt
 
-                if currentStroke == nil {
-                    currentStroke = EraseStroke(
-                        normalizedPoints: [pt],
-                        normalizedLineWidth: brushSizeRatio
-                    )
-                } else {
-                    currentStroke?.normalizedPoints.append(pt)
+                if editorMode == .brush {
+                    activeTouchNormPoint = pt
+                    if currentStroke == nil {
+                        currentStroke = EraseStroke(
+                            normalizedPoints: [pt],
+                            normalizedLineWidth: brushSizeRatio
+                        )
+                    } else {
+                        currentStroke?.normalizedPoints.append(pt)
+                    }
                 }
             }
-            .onEnded { _ in
+            .onEnded { value in
                 activeTouchNormPoint = nil
-                guard !isZoomMode else {
+                guard canvasSize.width > 0, canvasSize.height > 0 else {
                     currentStroke = nil
                     return
                 }
-                if let finished = currentStroke {
-                    strokes.append(finished)
-                    redoStrokes.removeAll()
+
+                if editorMode == .brush {
+                    if let finished = currentStroke {
+                        onCommitStroke(finished)
+                    }
+                    currentStroke = nil
+                } else if editorMode == .objectTap {
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist < 16 {
+                        let normX = min(max(value.location.x / canvasSize.width, 0), 1)
+                        let normY = min(max(value.location.y / canvasSize.height, 0), 1)
+                        onTapDetectObject(CGPoint(x: normX, y: normY))
+                    }
                 }
-                currentStroke = nil
             }
     }
 
     private func panGesture() -> some Gesture {
         DragGesture()
             .onChanged { value in
-                guard isZoomMode else { return }
+                guard editorMode == .zoom else { return }
                 panOffset = CGSize(
                     width: lastPanOffset.width + value.translation.width,
                     height: lastPanOffset.height + value.translation.height
