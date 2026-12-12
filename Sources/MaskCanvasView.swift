@@ -10,8 +10,11 @@ struct MaskCanvasView: View {
     @Binding var panOffset: CGSize
 
     @State private var currentStroke: EraseStroke?
+    @State private var activeTouchNormPoint: CGPoint?
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var lastPanOffset: CGSize = .zero
+
+    private let loupeSize: CGFloat = 118
 
     var body: some View {
         GeometryReader { geo in
@@ -38,6 +41,15 @@ struct MaskCanvasView: View {
                 .gesture(drawGesture(canvasSize: fittedSize), including: isZoomMode ? .none : .all)
                 .scaleEffect(zoomScale)
                 .offset(panOffset)
+
+                if !isZoomMode, let normPt = activeTouchNormPoint, fittedSize.width > 0, fittedSize.height > 0 {
+                    loupeOverlay(
+                        normPoint: normPt,
+                        fittedSize: fittedSize,
+                        containerSize: geo.size
+                    )
+                    .allowsHitTesting(false)
+                }
             }
             .contentShape(Rectangle())
             .gesture(panGesture(), including: isZoomMode ? .gesture : .subviews)
@@ -54,7 +66,87 @@ struct MaskCanvasView: View {
                     lastPanOffset = .zero
                 }
             }
+            .onChange(of: isZoomMode) { zoomActive in
+                if zoomActive {
+                    activeTouchNormPoint = nil
+                    currentStroke = nil
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func loupeOverlay(normPoint: CGPoint, fittedSize: CGSize, containerSize: CGSize) -> some View {
+        let localX = normPoint.x * fittedSize.width
+        let localY = normPoint.y * fittedSize.height
+
+        // Quy đổi vị trí đầu ngón tay ra tọa độ màn hình hiện tại
+        let screenX = containerSize.width / 2 + (localX - fittedSize.width / 2) * zoomScale + panOffset.width
+        let screenY = containerSize.height / 2 + (localY - fittedSize.height / 2) * zoomScale + panOffset.height
+
+        let half = loupeSize / 2
+        let loupeScale = max(2.4, zoomScale * 1.8)
+        let cursorDiameter = max(6, brushSizeRatio * fittedSize.width) * loupeScale
+
+        // Nếu ngón tay ở vùng cao, đưa kính lúp sang góc đối diện; ngược lại đặt ngay phía trên ngón tay
+        let isNearTop = screenY < 175
+        let posX: CGFloat = {
+            if isNearTop {
+                return screenX < containerSize.width / 2
+                    ? (containerSize.width - half - 16)
+                    : (half + 16)
+            } else {
+                return min(max(screenX, half + 12), max(half + 12, containerSize.width - half - 12))
+            }
+        }()
+        let posY: CGFloat = isNearTop ? (half + 64) : (screenY - 108)
+
+        ZStack {
+            Color.black
+
+            ZStack {
+                Image(uiImage: image)
+                    .resizable()
+                    .frame(width: fittedSize.width, height: fittedSize.height)
+
+                Canvas { context, size in
+                    let allStrokes = strokes + (currentStroke.map { [$0] } ?? [])
+                    for stroke in allStrokes {
+                        drawStroke(stroke, in: &context, canvasSize: size)
+                    }
+                }
+                .frame(width: fittedSize.width, height: fittedSize.height)
+            }
+            .offset(
+                x: (0.5 - normPoint.x) * fittedSize.width,
+                y: (0.5 - normPoint.y) * fittedSize.height
+            )
+            .scaleEffect(loupeScale)
+
+            // Vòng tròn kích thước đầu cọ ngay tại tâm kính lúp
+            Circle()
+                .fill(Color.red.opacity(0.18))
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.95), lineWidth: 1.5)
+                        .shadow(color: .black.opacity(0.6), radius: 1)
+                )
+                .frame(width: cursorDiameter, height: cursorDiameter)
+
+            // Tâm con trỏ (+) giúp căn chính xác từng điểm ảnh
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.85), radius: 1.5)
+        }
+        .frame(width: loupeSize, height: loupeSize)
+        .clipShape(Circle())
+        .overlay(
+            Circle()
+                .strokeBorder(Color.white, lineWidth: 2.5)
+        )
+        .shadow(color: .black.opacity(0.5), radius: 8, x: 0, y: 4)
+        .position(x: posX, y: posY)
     }
 
     private func drawStroke(_ stroke: EraseStroke, in context: inout GraphicsContext, canvasSize: CGSize) {
@@ -97,6 +189,7 @@ struct MaskCanvasView: View {
                 let normX = min(max(value.location.x / canvasSize.width, 0), 1)
                 let normY = min(max(value.location.y / canvasSize.height, 0), 1)
                 let pt = CGPoint(x: normX, y: normY)
+                activeTouchNormPoint = pt
 
                 if currentStroke == nil {
                     currentStroke = EraseStroke(
@@ -108,6 +201,7 @@ struct MaskCanvasView: View {
                 }
             }
             .onEnded { _ in
+                activeTouchNormPoint = nil
                 guard !isZoomMode else {
                     currentStroke = nil
                     return
