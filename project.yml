@@ -17,6 +17,8 @@ targets:
       - path: Assets.xcassets
       - path: Resources/migan_pipeline_v2.onnx
         buildPhase: resources
+      - path: Resources/lama_fp32.onnx
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
