@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var strokes: [EraseStroke] = []
     @State private var redoStrokes: [EraseStroke] = []
 
+    @State private var selectedModel: InpaintingModel = .migan
     @State private var brushSizeRatio: CGFloat = 0.045
     @State private var isZoomMode: Bool = false
     @State private var zoomScale: CGFloat = 1.0
@@ -60,7 +61,7 @@ struct ContentView: View {
                                 ProgressView()
                                     .tint(.white)
                                     .scaleEffect(1.3)
-                                Text("MI-GAN đang xóa vật thể...")
+                                Text("\(selectedModel.shortName) đang xóa vật thể...")
                                     .font(.subheadline.weight(.medium))
                                     .foregroundColor(.white)
                             }
@@ -170,7 +171,7 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             Text("Chọn một bức ảnh để bắt đầu")
                 .font(.headline)
-            Text("Tô lên vật thể hoặc logo bạn muốn xóa.\nAI MI-GAN chạy hoàn toàn offline trên iPhone.")
+            Text("Tô lên vật thể hoặc logo bạn muốn xóa.\nHỗ trợ MI-GAN & LaMa chạy hoàn toàn offline trên iPhone.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -189,7 +190,15 @@ struct ContentView: View {
     }
 
     private var controlsPanel: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
+            Picker("Mô hình AI", selection: $selectedModel) {
+                ForEach(InpaintingModel.allCases) { model in
+                    Text(model.displayName).tag(model)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+
             HStack(spacing: 12) {
                 Image(systemName: "circle.fill")
                     .font(.system(size: 8))
@@ -275,7 +284,7 @@ struct ContentView: View {
             }
             .padding(.horizontal)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(.bar)
         .disabled(isProcessing)
     }
@@ -333,11 +342,16 @@ struct ContentView: View {
         guard let activeImage = currentImage, !strokes.isEmpty else { return }
         let strokesToApply = strokes
         let sessionOriginal = originalImage
+        let modelToUse = selectedModel
         isProcessing = true
 
         Task {
             do {
-                let result = try await inpainter.inpaint(image: activeImage, strokes: strokesToApply)
+                let result = try await inpainter.inpaint(
+                    image: activeImage,
+                    strokes: strokesToApply,
+                    model: modelToUse
+                )
                 await MainActor.run {
                     guard sessionOriginal === originalImage else {
                         isProcessing = false
