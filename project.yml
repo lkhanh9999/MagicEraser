@@ -1,0 +1,37 @@
+name: MagicEraser
+options:
+  bundleIdPrefix: com.magiceraser
+  deploymentTarget:
+    iOS: "16.0"
+
+packages:
+  OnnxRuntime:
+    url: https://github.com/microsoft/onnxruntime-swift-package-manager.git
+    from: 1.20.0
+
+targets:
+  MagicEraser:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/migan_pipeline_v2.onnx
+        buildPhase: resources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Magic Eraser
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu ảnh đã chỉnh sửa vào Thư viện."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.magiceraser.app
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - package: OnnxRuntime
+        product: onnxruntime
