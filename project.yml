@@ -6,8 +6,7 @@ options:
 
 packages:
   OnnxRuntime:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager.git
-    from: 1.20.0
+    path: Packages/OnnxRuntimeLocal
 
 targets:
   MagicEraser:
@@ -32,6 +31,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.magiceraser.app
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
     dependencies:
       - package: OnnxRuntime
         product: onnxruntime
