@@ -1,0 +1,306 @@
+import SwiftUI
+import PhotosUI
+import Photos
+
+struct ContentView: View {
+    @State private var selectedItem: PhotosPickerItem?
+    @State private var originalImage: UIImage?
+    @State private var imageHistory: [UIImage] = []
+    @State private var historyIndex: Int = -1
+
+    @State private var strokes: [EraseStroke] = []
+    @State private var redoStrokes: [EraseStroke] = []
+
+    @State private var brushSizeRatio: CGFloat = 0.045
+    @State private var isZoomMode: Bool = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var showOriginalPreview: Bool = false
+
+    @State private var isProcessing: Bool = false
+    @State private var alertMessage: String?
+
+    private let inpainter = MIGANInpainter()
+
+    private var currentImage: UIImage? {
+        guard historyIndex >= 0, historyIndex < imageHistory.count else { return nil }
+        return imageHistory[historyIndex]
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let activeImage = currentImage {
+                    ZStack {
+                        MaskCanvasView(
+                            image: showOriginalPreview ? (originalImage ?? activeImage) : activeImage,
+                            strokes: $strokes,
+                            redoStrokes: $redoStrokes,
+                            brushSizeRatio: brushSizeRatio,
+                            isZoomMode: isZoomMode,
+                            zoomScale: $zoomScale,
+                            panOffset: $panOffset
+                        )
+
+                        if isProcessing {
+                            Color.black.opacity(0.45)
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(1.3)
+                                Text("MI-GAN đang xóa vật thể...")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(.white)
+                            }
+                            .padding(24)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        }
+
+                        VStack {
+                            HStack {
+                                if zoomScale > 1.02 {
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            zoomScale = 1.0
+                                            panOffset = .zero
+                                        }
+                                    } label: {
+                                        Label("Thu gọn", systemImage: "arrow.down.right.and.arrow.up.left")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(.ultraThinMaterial, in: Capsule())
+                                    }
+                                }
+
+                                Spacer()
+
+                                Label("Giữ để xem ảnh gốc", systemImage: "eye")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .onLongPressGesture(minimumDuration: 0.01, pressing: { pressing in
+                                        showOriginalPreview = pressing
+                                    }, perform: {})
+                            }
+                            .padding()
+                            Spacer()
+                        }
+                    }
+
+                    controlsPanel
+                } else {
+                    emptyStateView
+                }
+            }
+            .navigationTitle("Magic Eraser")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    PhotosPicker(selection: $selectedItem, matching: .images) {
+                        Label("Chọn ảnh", systemImage: "photo.on.rectangle")
+                    }
+                }
+
+                if let activeImage = currentImage {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        ShareLink(
+                            item: Image(uiImage: activeImage),
+                            preview: SharePreview("Ảnh đã xóa vật thể", image: Image(uiImage: activeImage))
+                        ) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+
+                        Button {
+                            saveToPhotoLibrary(activeImage)
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                    }
+                }
+            }
+            .onChange(of: selectedItem) { newItem in
+                loadSelectedPhoto(newItem)
+            }
+            .alert("Thông báo", isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(alertMessage ?? "")
+            }
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Image(systemName: "wand.and.stars")
+                .font(.system(size: 56))
+                .foregroundStyle(.blue)
+            Text("Chọn một bức ảnh để bắt đầu")
+                .font(.headline)
+            Text("Tô lên vật thể hoặc logo bạn muốn xóa.\nAI MI-GAN chạy hoàn toàn offline trên iPhone.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+
+            PhotosPicker(selection: $selectedItem, matching: .images) {
+                Text("Mở Thư viện ảnh")
+                    .font(.headline)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+                    .background(Color.blue, in: Capsule())
+                    .foregroundColor(.white)
+            }
+            Spacer()
+        }
+    }
+
+    private var controlsPanel: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 8))
+                Slider(value: $brushSizeRatio, in: 0.01...0.12)
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 20))
+            }
+            .padding(.horizontal)
+
+            HStack(spacing: 16) {
+                Button {
+                    isZoomMode.toggle()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: isZoomMode ? "hand.draw" : "magnifyingglass")
+                        Text(isZoomMode ? "Đang Zoom" : "Đang Tô nét")
+                            .font(.caption2)
+                    }
+                }
+                .foregroundStyle(isZoomMode ? .orange : .primary)
+
+                Button {
+                    undoAction()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.backward")
+                        Text("Hoàn tác")
+                            .font(.caption2)
+                    }
+                }
+                .disabled(strokes.isEmpty && historyIndex <= 0)
+
+                Button {
+                    strokes.removeAll()
+                    redoStrokes.removeAll()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "trash")
+                        Text("Xóa nét")
+                            .font(.caption2)
+                    }
+                }
+                .disabled(strokes.isEmpty)
+
+                Spacer()
+
+                Button {
+                    runErase()
+                } label: {
+                    Label("Xóa ngay", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(strokes.isEmpty ? Color.gray.opacity(0.4) : Color.blue, in: Capsule())
+                        .foregroundColor(.white)
+                }
+                .disabled(strokes.isEmpty || isProcessing)
+            }
+            .padding(.horizontal)
+        }
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+
+    private func loadSelectedPhoto(_ item: PhotosPickerItem?) {
+        guard let item else { return }
+        Task {
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let uiImage = UIImage(data: data) {
+                await MainActor.run {
+                    originalImage = uiImage
+                    imageHistory = [uiImage]
+                    historyIndex = 0
+                    strokes.removeAll()
+                    redoStrokes.removeAll()
+                    zoomScale = 1.0
+                    panOffset = .zero
+                    isZoomMode = false
+                }
+            }
+        }
+    }
+
+    private func undoAction() {
+        if !strokes.isEmpty {
+            let last = strokes.removeLast()
+            redoStrokes.append(last)
+        } else if historyIndex > 0 {
+            historyIndex -= 1
+        }
+    }
+
+    private func runErase() {
+        guard let activeImage = currentImage, !strokes.isEmpty else { return }
+        let strokesToApply = strokes
+        isProcessing = true
+
+        Task {
+            do {
+                let result = try await inpainter.inpaint(image: activeImage, strokes: strokesToApply)
+                await MainActor.run {
+                    if historyIndex < imageHistory.count - 1 {
+                        imageHistory = Array(imageHistory.prefix(historyIndex + 1))
+                    }
+                    imageHistory.append(result)
+                    historyIndex = imageHistory.count - 1
+                    strokes.removeAll()
+                    redoStrokes.removeAll()
+                    isProcessing = false
+                }
+            } catch {
+                await MainActor.run {
+                    isProcessing = false
+                    alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func saveToPhotoLibrary(_ image: UIImage) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    alertMessage = "Vui lòng cấp quyền lưu ảnh trong Cài đặt > Magic Eraser."
+                }
+                return
+            }
+
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            } completionHandler: { success, error in
+                DispatchQueue.main.async {
+                    if success {
+                        alertMessage = "Đã lưu ảnh vào Thư viện!"
+                    } else {
+                        alertMessage = "Lỗi lưu ảnh: \(error?.localizedDescription ?? "Không xác định")"
+                    }
+                }
+            }
+        }
+    }
+}
