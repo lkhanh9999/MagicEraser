@@ -96,5 +96,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: MagicEraser-Android10-ARM-APK
-          path: ${{ env.ROOT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          path: >-
+            ${{ env.ROOT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
