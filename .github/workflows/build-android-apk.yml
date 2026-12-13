@@ -14,18 +14,56 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
-      - name: Verify ONNX models exist
+      - name: Locate android project & download missing ONNX models
         run: |
-          for f in migan_pipeline_v2.onnx lama_fp32.onnx \
-                   mobile_sam_image_encoder.onnx \
-                   sam_mask_decoder_single.onnx; do
-            if [ ! -f "Resources/$f" ]; then
-              echo "Missing model: Resources/$f"
-              exit 1
+          if [ -d "android" ]; then
+            ROOT_DIR="."
+          elif [ -d "MagicEraser-main/android" ]; then
+            ROOT_DIR="MagicEraser-main"
+          else
+            echo "Cannot find android/ directory!"
+            exit 1
+          fi
+
+          echo "ROOT_DIR=$ROOT_DIR" >> $GITHUB_ENV
+          RES_DIR="$ROOT_DIR/Resources"
+          mkdir -p "$RES_DIR"
+
+          download_if_missing() {
+            local file="$1"
+            local url="$2"
+            local path="$RES_DIR/$file"
+            local size=0
+            if [ -f "$path" ]; then
+              size=$(wc -c < "$path")
             fi
-          done
-          ls -lh Resources/
+            if [ "$size" -lt 1000000 ]; then
+              echo "Downloading $file..."
+              curl -fSL --retry 3 "$url" -o "$path"
+            else
+              echo "Found $file ($size bytes)"
+            fi
+          }
+
+          MIGAN_URL="https://huggingface.co/andraniksargsyan/migan"
+          MIGAN_URL="$MIGAN_URL/resolve/main/migan_pipeline_v2.onnx"
+
+          LAMA_URL="https://huggingface.co/Carve/LaMa-ONNX"
+          LAMA_URL="$LAMA_URL/resolve/main/lama_fp32.onnx"
+
+          SAM_BASE="https://huggingface.co/Acly/MobileSAM/resolve/main"
+          SAM_ENC_URL="$SAM_BASE/mobile_sam_image_encoder.onnx"
+          SAM_DEC_URL="$SAM_BASE/sam_mask_decoder_single.onnx"
+
+          download_if_missing "migan_pipeline_v2.onnx" "$MIGAN_URL"
+          download_if_missing "lama_fp32.onnx" "$LAMA_URL"
+          download_if_missing "mobile_sam_image_encoder.onnx" "$SAM_ENC_URL"
+          download_if_missing "sam_mask_decoder_single.onnx" "$SAM_DEC_URL"
+
+          ls -lh "$RES_DIR"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -47,11 +85,11 @@ jobs:
 
       - name: Build Debug APK (ARM64 & ARMv7)
         run: |
-          gradle -p android assembleDebug --no-daemon
+          gradle -p "$ROOT_DIR/android" assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MagicEraser-Android10-ARM-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.ROOT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
