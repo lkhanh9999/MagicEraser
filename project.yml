@@ -7,9 +7,6 @@ options:
 packages:
   OnnxRuntime:
     path: Packages/OnnxRuntimeLocal
-  StableDiffusion:
-    url: https://github.com/apple/ml-stable-diffusion.git
-    from: 1.1.0
 
 targets:
   MagicEraser:
@@ -25,12 +22,6 @@ targets:
       - path: Resources/mobile_sam_image_encoder.onnx
         buildPhase: resources
       - path: Resources/sam_mask_decoder_single.onnx
-        buildPhase: resources
-      - path: Resources/clipseg_rd64_quantized.onnx
-        buildPhase: resources
-      - path: Resources/clipseg_vocab.json
-        buildPhase: resources
-      - path: Resources/clipseg_merges.txt
         buildPhase: resources
     info:
       path: Info.plist
@@ -50,12 +41,9 @@ targets:
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: MagicEraser.entitlements
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
     dependencies:
       - package: OnnxRuntime
         product: onnxruntime
-      - package: StableDiffusion
-        product: StableDiffusion
