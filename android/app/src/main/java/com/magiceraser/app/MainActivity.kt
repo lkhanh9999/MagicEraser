@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val colors = darkColorScheme(
                 primary = Color(0xFF2563EB),
+                onPrimary = Color.White,
                 background = Color(0xFF111318),
                 surface = Color(0xFF181B22)
             )
@@ -387,7 +388,8 @@ fun MagicEraserScreen() {
                                         context, activeImage, isSourcePng
                                     )
                                     alertMessage = if (ok) {
-                                        "Đã lưu ảnh vào Thư viện (Pictures/MagicEraser)!"
+                                        "Đã lưu ảnh vào Thư viện " +
+                                            "(Pictures/MagicEraser)!"
                                     } else {
                                         "Không thể lưu ảnh vào Thư viện."
                                     }
@@ -624,6 +626,10 @@ private fun EmptyStateView(onPick: () -> Unit) {
         Button(
             onClick = onPick,
             shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF2563EB),
+                contentColor = Color.White
+            ),
             contentPadding = PaddingValues(
                 horizontal = 24.dp,
                 vertical = 12.dp
@@ -796,7 +802,9 @@ private fun ControlsPanel(
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF2563EB),
-                        disabledContainerColor = Color(0xFF374151)
+                        contentColor = Color.White,
+                        disabledContainerColor = Color(0xFF374151),
+                        disabledContentColor = Color(0xFF9CA3AF)
                     ),
                     contentPadding = PaddingValues(
                         horizontal = 16.dp,
