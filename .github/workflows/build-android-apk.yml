@@ -17,7 +17,7 @@ jobs:
         with:
           lfs: true
 
-      - name: Locate android project & download missing ONNX models
+      - name: Locate project & download missing ONNX models
         run: |
           if [ -d "android" ]; then
             ROOT_DIR="."
@@ -71,12 +71,17 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android 35 SDK & Build Tools
+      - name: Setup Android 35 SDK & Accept Licenses
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$SDKM" --licenses > /dev/null
+          set -o pipefail
+          "$SDKM" "platform-tools" "platforms;android-35" \
+            "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
