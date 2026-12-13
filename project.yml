@@ -2,11 +2,14 @@ name: MagicEraser
 options:
   bundleIdPrefix: com.magiceraser
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "16.2"
 
 packages:
   OnnxRuntime:
     path: Packages/OnnxRuntimeLocal
+  StableDiffusion:
+    url: https://github.com/apple/ml-stable-diffusion.git
+    from: 1.1.0
 
 targets:
   MagicEraser:
@@ -23,13 +26,21 @@ targets:
         buildPhase: resources
       - path: Resources/sam_mask_decoder_single.onnx
         buildPhase: resources
+      - path: Resources/clipseg_rd64_quantized.onnx
+        buildPhase: resources
+      - path: Resources/clipseg_vocab.json
+        buildPhase: resources
+      - path: Resources/clipseg_merges.txt
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: Magic Eraser
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "2"
         UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu ảnh đã chỉnh sửa vào Thư viện."
@@ -45,3 +56,5 @@ targets:
     dependencies:
       - package: OnnxRuntime
         product: onnxruntime
+      - package: StableDiffusion
+        product: StableDiffusion
