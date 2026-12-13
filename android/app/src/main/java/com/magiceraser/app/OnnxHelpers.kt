@@ -9,6 +9,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -53,12 +54,13 @@ object OnnxHelpers {
         return target
     }
 
-    fun directFloatBuffer(array: FloatArray): ByteBuffer {
-        val buf = ByteBuffer.allocateDirect(array.size * 4)
+    fun directFloatBuffer(array: FloatArray): FloatBuffer {
+        val fb = ByteBuffer.allocateDirect(array.size * 4)
             .order(ByteOrder.nativeOrder())
-        buf.asFloatBuffer().put(array)
-        buf.rewind()
-        return buf
+            .asFloatBuffer()
+        fb.put(array)
+        fb.rewind()
+        return fb
     }
 
     fun directByteBuffer(array: ByteArray): ByteBuffer {
@@ -89,7 +91,9 @@ object OnnxHelpers {
             for (x in 0 until width) {
                 if (active > 0) temp[row + x] = 255.toByte()
                 val leftOut = x - radius
-                if (leftOut >= 0 && (src[row + leftOut].toInt() and 0xFF) > 0) {
+                if (leftOut >= 0 &&
+                    (src[row + leftOut].toInt() and 0xFF) > 0
+                ) {
                     active--
                 }
                 val rightIn = x + radius + 1
@@ -205,7 +209,7 @@ object OnnxHelpers {
         radius: Int
     ): IntArray {
         val count = w * h
-        var curr = IntArray(count) { mask[it].toInt() and 0xFF }
+        val curr = IntArray(count) { mask[it].toInt() and 0xFF }
         if (radius <= 0) return curr
 
         val next = IntArray(count)
@@ -258,7 +262,9 @@ object OnnxHelpers {
             .coerceIn(1, original.height - cy)
 
         val resizedAi = Bitmap.createScaledBitmap(aiCrop, cw, ch, true)
-        val maskBmp = Bitmap.createBitmap(maskW, maskH, Bitmap.Config.ARGB_8888)
+        val maskBmp = Bitmap.createBitmap(
+            maskW, maskH, Bitmap.Config.ARGB_8888
+        )
         val maskPixels = IntArray(maskW * maskH) { i ->
             val v = dilatedMask[i].toInt() and 0xFF
             (255 shl 24) or (v shl 16) or (v shl 8) or v
@@ -272,7 +278,9 @@ object OnnxHelpers {
         scaledMask.getPixels(scaledPx, 0, cw, 0, 0, cw, ch)
         scaledMask.recycle()
 
-        val rawAlpha = ByteArray(cw * ch) { (scaledPx[it] and 0xFF).toByte() }
+        val rawAlpha = ByteArray(cw * ch) {
+            (scaledPx[it] and 0xFF).toByte()
+        }
         val feather = max(3, min(10, (original.width * 0.0025f).roundToInt()))
         val softAlpha = blurMaskAlpha(rawAlpha, cw, ch, feather)
 
