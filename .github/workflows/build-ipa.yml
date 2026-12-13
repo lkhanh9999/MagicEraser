@@ -59,7 +59,9 @@ jobs:
               || git clone --depth 1 https://github.com/botforge-pro/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal \
               || git clone --depth 1 https://github.com/TypeWhisper/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal
 
-            curl -fL "https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip
+            curl -fL "https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip \
+              || curl -fL "https://onnxruntimepackages.z14.web.core.windows.net/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip
+
             mkdir -p /tmp/ort_extract
             unzip -q /tmp/ort_ios.zip -d /tmp/ort_extract
             XC_PATH=$(find /tmp/ort_extract -maxdepth 4 -name "onnxruntime.xcframework" -type d | head -n 1)
@@ -75,94 +77,77 @@ jobs:
           pkg_path = pathlib.Path("Packages/OnnxRuntimeLocal/Package.swift")
           text = pkg_path.read_text(encoding="utf-8")
 
-          def remove_matching_calls(src, markers):
-              for marker in markers:
-                  while True:
-                      idx = src.find(marker)
-                      if idx == -1:
-                          break
-                      # Tìm ngược về dấu '.' mở đầu lời gọi (.library / .target / .testTarget / .binaryTarget)
-                      start = src.rfind(".", 0, idx)
-                      if start == -1:
-                          break
-                      paren_open = src.find("(", start)
-                      if paren_open == -1:
-                          break
-                      depth = 0
-                      in_str = False
+          def find_matching_paren(src, open_idx):
+              depth = 0
+              in_str = False
+              esc = False
+              for i in range(open_idx, len(src)):
+                  ch = src[i]
+                  if esc:
                       esc = False
-                      end = len(src)
-                      for i in range(paren_open, len(src)):
-                          ch = src[i]
-                          if esc:
-                              esc = False
-                              continue
-                          if ch == "\\" and in_str:
-                              esc = True
-                              continue
-                          if ch == '"':
-                              in_str = not in_str
-                              continue
-                          if in_str:
-                              continue
-                          if ch == "(":
-                              depth += 1
-                          elif ch == ")":
-                              depth -= 1
-                              if depth == 0:
-                                  end = i + 1
-                                  break
-                      # Xóa dấu phẩy đứng sau nếu có
-                      tail = src[end:]
-                      m = re.match(r"\s*,", tail)
-                      if m:
-                          end += m.end()
-                      src = src[:start] + src[end:]
-              return src
+                      continue
+                  if ch == "\\" and in_str:
+                      esc = True
+                      continue
+                  if ch == '"':
+                      in_str = not in_str
+                      continue
+                  if in_str:
+                      continue
+                  if ch == "(":
+                      depth += 1
+                  elif ch == ")":
+                      depth -= 1
+                      if depth == 0:
+                          return i + 1
+              return len(src)
 
-          # Gỡ bỏ các target extensions/tests để tránh tải từ host lỗi
-          text = remove_matching_calls(text, [
-              'name: "onnxruntime_extensions"',
-              'name: "OnnxRuntimeExtensions"',
-              'name: "OnnxRuntimeExtensionsTests"',
-              'name: "OnnxRuntimeBindingsTests"',
-          ])
+          # 1. Cắt giữ phần đầu đến hết khối `let package = Package(...)`
+          m_pkg = re.search(r'let\s+package\s*=\s*Package\s*\(', text)
+          if not m_pkg:
+              raise RuntimeError("Không tìm thấy `let package = Package(`")
+          pkg_end = find_matching_paren(text, text.find("(", m_pkg.start()))
+          text = text[:pkg_end]
 
-          # Thay thế binaryTarget onnxruntime sang local xcframework
-          m = re.search(r'\.binaryTarget\s*\(\s*name:\s*"onnxruntime"\s*,', text)
-          if not m:
-              raise RuntimeError("Không tìm thấy binaryTarget onnxruntime trong Package.swift")
-          start = m.start()
-          paren_open = text.find("(", start)
-          depth = 0
-          in_str = False
-          esc = False
-          end = len(text)
-          for i in range(paren_open, len(text)):
-              ch = text[i]
-              if esc:
-                  esc = False
-                  continue
-              if ch == "\\" and in_str:
-                  esc = True
-                  continue
-              if ch == '"':
-                  in_str = not in_str
-                  continue
-              if in_str:
-                  continue
-              if ch == "(":
-                  depth += 1
-              elif ch == ")":
-                  depth -= 1
-                  if depth == 0:
-                      end = i + 1
+          # 2. Gỡ bỏ các library / target không dùng (extensions & tests)
+          for target_name in [
+              "onnxruntime_extensions",
+              "OnnxRuntimeExtensions",
+              "OnnxRuntimeExtensionsTests",
+              "OnnxRuntimeBindingsTests",
+          ]:
+              pattern = re.compile(
+                  r'(?:Target)?\.(?:library|target|testTarget|binaryTarget)\s*\(\s*name:\s*"'
+                  + re.escape(target_name)
+                  + r'"'
+              )
+              while True:
+                  m = pattern.search(text)
+                  if not m:
                       break
+                  open_paren = text.find("(", m.start())
+                  call_end = find_matching_paren(text, open_paren)
+                  tail = text[call_end:]
+                  m_comma = re.match(r'\s*,', tail)
+                  if m_comma:
+                      call_end += m_comma.end()
+                  text = text[:m.start()] + text[call_end:]
 
-          replacement = '.binaryTarget(\n            name: "onnxruntime",\n            path: "onnxruntime.xcframework"\n        )'
-          text = text[:start] + replacement + text[end:]
-          # Dọn dấu phẩy dư trước dấu đóng ngoặc vuông ']'
+          text = re.sub(r'\[\s*,', '[', text)
+          text = re.sub(r',\s*,', ',', text)
           text = re.sub(r',\s*\]', '\n    ]', text)
+
+          # 3. Gắn binaryTarget local vào cuối file
+          text += """
+
+          package.targets.append(
+              Target.binaryTarget(
+                  name: "onnxruntime",
+                  path: "onnxruntime.xcframework"
+              )
+          )
+          """
+
           pkg_path.write_text(text, encoding="utf-8")
           print("----- Patched Package.swift -----")
           print(text)
