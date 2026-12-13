@@ -6,7 +6,8 @@ options:
 
 packages:
   OnnxRuntime:
-    path: Packages/OnnxRuntimeLocal
+    url: https://github.com/microsoft/onnxruntime-swift-package-manager.git
+    from: "1.20.0"
 
 targets:
   MagicEraser:
