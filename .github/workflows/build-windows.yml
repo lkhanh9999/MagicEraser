@@ -1,0 +1,110 @@
+name: Build MagicEraser Windows 11 (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r windows/requirements.txt
+
+      - name: Download missing ONNX models
+        run: |
+          New-Item -ItemType Directory -Force -Path Resources | Out-Null
+          $models = @{
+            "Resources/migan_pipeline_v2.onnx" = `
+              "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
+            "Resources/lama_fp32.onnx" = `
+              "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx"
+            "Resources/mobile_sam_image_encoder.onnx" = `
+              "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx"
+            "Resources/sam_mask_decoder_single.onnx" = `
+              "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx"
+          }
+          foreach ($path in $models.Keys) {
+            if (-not (Test-Path $path)) {
+              curl.exe -fL $models[$path] -o $path
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Generate Windows Icon (.ico)
+        run: |
+          @'
+          from PIL import Image, ImageDraw
+          size = 512
+          img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+          draw = ImageDraw.Draw(img)
+          for y in range(size):
+              t = y / size
+              r = int(24 + (133 - 24) * t)
+              g = int(64 + (56 - 64) * t)
+              b = int(173 + (217 - 173) * t)
+              draw.line([(0, y), (size, y)], fill=(r, g, b, 255))
+          mask = Image.new("L", (size, size), 0)
+          ImageDraw.Draw(mask).rounded_rectangle(
+              [(0, 0), (size - 1, size - 1)], radius=104, fill=255
+          )
+          img.putalpha(mask)
+          draw = ImageDraw.Draw(img)
+          draw.line([(120, 392), (305, 207)], fill=(255, 255, 255, 255), width=42)
+          draw.ellipse([(99, 371), (141, 413)], fill=(255, 255, 255, 255))
+          draw.line([(265, 247), (305, 207)], fill=(253, 212, 77, 255), width=42)
+          draw.ellipse([(284, 186), (326, 228)], fill=(253, 212, 77, 255))
+          for cx, cy, rad, col in [
+              (348, 158, 66, (255, 255, 255, 255)),
+              (214, 144, 34, (255, 237, 140, 255)),
+              (380, 280, 28, (255, 255, 255, 255)),
+          ]:
+              c = rad * 0.22
+              pts = [
+                  (cx, cy - rad), (cx + c, cy - c),
+                  (cx + rad, cy), (cx + c, cy + c),
+                  (cx, cy + rad), (cx - c, cy + c),
+                  (cx - rad, cy), (cx - c, cy - c),
+              ]
+              draw.polygon(pts, fill=col)
+          img.save(
+              "windows/app.ico",
+              format="ICO",
+              sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)],
+          )
+          '@ | python -
+
+      - name: Build MagicEraser.exe
+        run: |
+          pyinstaller --noconfirm --onedir --windowed `
+            --name MagicEraser `
+            --icon windows/app.ico `
+            --collect-all onnxruntime `
+            --add-data "Resources;Resources" `
+            windows/magic_eraser_win.py
+
+      - name: Zip Windows Package
+        run: |
+          Compress-Archive -Path dist\MagicEraser -DestinationPath MagicEraser-Windows11.zip
+
+      - name: Upload MagicEraser-Windows11.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagicEraser-Windows11
+          path: MagicEraser-Windows11.zip
