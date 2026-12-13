@@ -14,6 +14,19 @@ jobs:
         with:
           lfs: true
 
+      - name: Setup OnnxRuntimeLocal
+        run: |
+          if [ ! -f "Packages/OnnxRuntimeLocal/Package.swift" ]; then
+            rm -rf Packages/OnnxRuntimeLocal
+            mkdir -p Packages
+            git clone --depth 1 \
+              https://github.com/masicai/onnxruntime-swift-package-manager.git \
+              Packages/OnnxRuntimeLocal || \
+            git clone --depth 1 \
+              https://github.com/botforge-pro/onnxruntime-swift-package-manager.git \
+              Packages/OnnxRuntimeLocal
+          fi
+
       - name: Download missing ONNX models
         run: |
           mkdir -p Resources
