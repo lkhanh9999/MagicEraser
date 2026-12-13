@@ -5,25 +5,51 @@ struct SDModelSetupView: View {
     @ObservedObject var manager: SDModelManager
     @Environment(\.dismiss) private var dismiss
     @State private var showFolderPicker = false
+    @State private var availableRAM: Int = GenerativeObjectAdder.availableMemoryMB()
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("Thêm vật thể bằng AI Offline", systemImage: "wand.and.stars.inverse")
-                            .font(.headline)
-                        Text("Tính năng này sử dụng Stable Diffusion 1.5 (Core ML) chạy trực tiếp trên iPhone, không cần mạng sau khi tải gói model (~1.7 GB).")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        Label(
+                            "Thêm vật thể bằng AI Offline",
+                            systemImage: "wand.and.stars.inverse"
+                        )
+                        .font(.headline)
+
+                        Text(
+                            "Sử dụng Stable Diffusion 1.5 (Core ML bản chia Chunk) " +
+                            "chạy trực tiếp trên iPhone, không cần mạng sau khi tải (~1.7 GB)."
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 4)
                 }
 
-                Section("Lưu ý cho iPhone 11 Pro Max (4GB RAM / iOS 16)") {
-                    Text("• Hệ thống tự động giải phóng SAM, CLIPSeg & LaMa trước khi chạy để tránh tràn RAM.\n• Nên giữ máy mát, đóng app chạy ngầm khác trước khi thêm vật thể.\n• Thời gian tạo mỗi ảnh khoảng 45–90 giây trên chip A13.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Section("Tối ưu cho iPhone 11 Pro Max (4GB RAM / iOS 16.6.1)") {
+                    HStack {
+                        Text("RAM khả dụng hiện tại")
+                        Spacer()
+                        Text(availableRAM > 0 ? "\(availableRAM) MB" : "Không rõ")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(availableRAM >= 900 ? .green : .orange)
+                    }
+
+                    Picker("Bộ xử lý AI", selection: $manager.computePreferenceRaw) {
+                        ForEach(SDComputePreference.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+
+                    Text(
+                        "• Tự động giải phóng SAM, CLIPSeg, LaMa & MI-GAN trước khi vẽ.\n" +
+                        "• Nếu Neural Engine bị văng khi RAM đầy, hãy chuyển sang CPU + GPU.\n" +
+                        "• Thời gian tạo mỗi ảnh khoảng 35–70 giây trên chip A13."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
                 Section("Trạng thái gói Model") {
@@ -51,7 +77,9 @@ struct SDModelSetupView: View {
                             manager.startDownload()
                         } label: {
                             Label(
-                                manager.isInstalled ? "Tải lại từ Hugging Face (~1.7 GB)" : "Tải gói Core ML SD 1.5 (~1.7 GB)",
+                                manager.isInstalled
+                                    ? "Tải lại từ Hugging Face (~1.7 GB)"
+                                    : "Tải gói Core ML SD 1.5 (~1.7 GB)",
                                 systemImage: "icloud.and.arrow.down"
                             )
                         }
@@ -59,7 +87,10 @@ struct SDModelSetupView: View {
                         Button {
                             showFolderPicker = true
                         } label: {
-                            Label("Chọn thư mục SDModel từ ứng dụng Tệp", systemImage: "folder")
+                            Label(
+                                "Chọn thư mục SDModel từ ứng dụng Tệp",
+                                systemImage: "folder"
+                            )
                         }
 
                         if manager.isInstalled {
@@ -88,6 +119,9 @@ struct SDModelSetupView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Đóng") { dismiss() }
                 }
+            }
+            .onAppear {
+                availableRAM = GenerativeObjectAdder.availableMemoryMB()
             }
             .fileImporter(
                 isPresented: $showFolderPicker,
