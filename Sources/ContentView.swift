@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PhotosUI
 import Photos
 import UniformTypeIdentifiers
@@ -48,7 +49,9 @@ struct ContentView: View {
     @State private var textActionMode: TextActionMode = .removeByText
     @State private var vietnamesePrompt: String = ""
     @State private var useSAMRefine: Bool = true
+    @State private var sdCreativity: SDGenerationCreativity = .balanced
     @State private var showSDSetupSheet: Bool = false
+    @State private var activeCancelToken: SDGenerationCancelToken?
     @FocusState private var isPromptFocused: Bool
 
     @StateObject private var sdModelManager = SDModelManager()
@@ -61,7 +64,16 @@ struct ContentView: View {
     private let objectDetector = SAMObjectDetector()
     private let textMaskDetector = TextMaskDetector()
     private let objectAdder = GenerativeObjectAdder()
-    private let maxHistoryCount = 10
+    private let maxHistoryCount = 5
+
+    private let quickAddSuggestions = [
+        "Con mèo trắng",
+        "Ly cà phê",
+        "Bó hoa hồng",
+        "Chó corgi",
+        "Đèn lồng",
+        "Kính râm"
+    ]
 
     private var currentImage: UIImage? {
         guard historyIndex >= 0, historyIndex < imageHistory.count else { return nil }
@@ -86,7 +98,9 @@ struct ContentView: View {
                 if let activeImage = currentImage {
                     ZStack {
                         MaskCanvasView(
-                            image: showOriginalPreview ? (originalImage ?? activeImage) : activeImage,
+                            image: showOriginalPreview
+                                ? (originalImage ?? activeImage)
+                                : activeImage,
                             strokes: $strokes,
                             detectedMasks: detectedMasks,
                             brushSizeRatio: brushSizeRatio,
@@ -108,8 +122,8 @@ struct ContentView: View {
                         .allowsHitTesting(!isProcessing)
 
                         if isProcessing {
-                            Color.black.opacity(0.45)
-                            VStack(spacing: 12) {
+                            Color.black.opacity(0.48)
+                            VStack(spacing: 14) {
                                 ProgressView()
                                     .tint(.white)
                                     .scaleEffect(1.3)
@@ -117,9 +131,29 @@ struct ContentView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
+
+                                if let token = activeCancelToken {
+                                    Button(role: .destructive) {
+                                        token.cancel()
+                                        processingMessage = "Đang hủy..."
+                                    } label: {
+                                        Text("Hủy tạo")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                Color.red.opacity(0.85),
+                                                in: Capsule()
+                                            )
+                                            .foregroundColor(.white)
+                                    }
+                                }
                             }
                             .padding(24)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                            .background(
+                                .ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 16)
+                            )
                         }
 
                         VStack {
@@ -131,11 +165,14 @@ struct ContentView: View {
                                             panOffset = .zero
                                         }
                                     } label: {
-                                        Label("Thu gọn", systemImage: "arrow.down.right.and.arrow.up.left")
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                            .background(.ultraThinMaterial, in: Capsule())
+                                        Label(
+                                            "Thu gọn",
+                                            systemImage: "arrow.down.right.and.arrow.up.left"
+                                        )
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(.ultraThinMaterial, in: Capsule())
                                     }
                                     .disabled(isProcessing)
                                 }
@@ -191,13 +228,20 @@ struct ContentView: View {
                                 if !showTextBar { isPromptFocused = false }
                             }
                         } label: {
-                            Image(systemName: showTextBar ? "text.bubble.fill" : "text.bubble")
+                            Image(
+                                systemName: showTextBar
+                                    ? "text.bubble.fill"
+                                    : "text.bubble"
+                            )
                         }
                         .disabled(isProcessing)
 
                         ShareLink(
                             item: Image(uiImage: activeImage),
-                            preview: SharePreview("Ảnh đã chỉnh sửa", image: Image(uiImage: activeImage))
+                            preview: SharePreview(
+                                "Ảnh đã chỉnh sửa",
+                                image: Image(uiImage: activeImage)
+                            )
                         ) {
                             Image(systemName: "square.and.arrow.up")
                         }
@@ -218,10 +262,13 @@ struct ContentView: View {
             .sheet(isPresented: $showSDSetupSheet) {
                 SDModelSetupView(manager: sdModelManager)
             }
-            .alert("Thông báo", isPresented: Binding(
-                get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil } }
-            )) {
+            .alert(
+                "Thông báo",
+                isPresented: Binding(
+                    get: { alertMessage != nil },
+                    set: { if !$0 { alertMessage = nil } }
+                )
+            ) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
@@ -353,7 +400,10 @@ struct ContentView: View {
                         .fixedSize()
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(hasAnyMask ? Color.blue : Color.gray.opacity(0.4), in: Capsule())
+                        .background(
+                            hasAnyMask ? Color.blue : Color.gray.opacity(0.4),
+                            in: Capsule()
+                        )
                         .foregroundColor(.white)
                 }
                 .disabled(!hasAnyMask || isProcessing)
@@ -383,8 +433,39 @@ struct ContentView: View {
                     Button {
                         showSDSetupSheet = true
                     } label: {
-                        Image(systemName: sdModelManager.isInstalled ? "checkmark.circle.fill" : "arrow.down.circle")
-                            .foregroundStyle(sdModelManager.isInstalled ? .green : .orange)
+                        Image(
+                            systemName: sdModelManager.isInstalled
+                                ? "gearshape.circle.fill"
+                                : "arrow.down.circle.fill"
+                        )
+                        .font(.title3)
+                        .foregroundStyle(sdModelManager.isInstalled ? .green : .orange)
+                    }
+                }
+            }
+
+            if textActionMode == .addByText {
+                Picker("Mức độ vẽ", selection: $sdCreativity) {
+                    ForEach(SDGenerationCreativity.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickAddSuggestions, id: \.self) { item in
+                            Button {
+                                vietnamesePrompt = item
+                            } label: {
+                                Text(item)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.purple)
+                            }
+                        }
                     }
                 }
             }
@@ -393,7 +474,9 @@ struct ContentView: View {
                 TextField(
                     textActionMode == .removeByText
                         ? "VD: người, xe máy, cột điện..."
-                        : "Tô vùng trước rồi nhập: VD con mèo trắng...",
+                        : (hasAnyMask
+                            ? "VD: con mèo trắng, ly cà phê..."
+                            : "Hãy tô vùng muốn thêm trước..."),
                     text: $vietnamesePrompt
                 )
                 .textFieldStyle(.roundedBorder)
@@ -416,11 +499,15 @@ struct ContentView: View {
                 Button {
                     executeTextAction()
                 } label: {
+                    let activeColor: Color = textActionMode == .removeByText ? .orange : .purple
                     Text(textActionMode == .removeByText ? "Tìm vùng" : "Thêm vào")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(canRunTextAction ? (textActionMode == .removeByText ? Color.orange : Color.purple) : Color.gray.opacity(0.4), in: Capsule())
+                        .background(
+                            canRunTextAction ? activeColor : Color.gray.opacity(0.4),
+                            in: Capsule()
+                        )
                         .foregroundColor(.white)
                 }
                 .disabled(!canRunTextAction)
@@ -432,11 +519,7 @@ struct ContentView: View {
 
     private var canRunTextAction: Bool {
         let trimmed = vietnamesePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty && !isProcessing else { return false }
-        if textActionMode == .addByText {
-            return true
-        }
-        return true
+        return !trimmed.isEmpty && !isProcessing
     }
 
     private func executeTextAction() {
@@ -453,7 +536,9 @@ struct ContentView: View {
         guard let activeImage = currentImage, !isProcessing else { return }
         let phrases = ViToEnTranslator.translateForDetection(vietnamesePrompt)
         guard !phrases.isEmpty else {
-            alertMessage = "Vui lòng nhập tên vật thể muốn tìm hoặc xoá (ví dụ: người, xe máy, cột điện)."
+            alertMessage =
+                "Vui lòng nhập tên vật thể muốn tìm hoặc xoá " +
+                "(ví dụ: người, xe máy, cột điện)."
             return
         }
 
@@ -466,13 +551,18 @@ struct ContentView: View {
 
         Task {
             do {
-                let detection = try await textMaskDetector.detectMask(in: activeImage, phrases: phrases)
+                let detection = try await textMaskDetector.detectMask(
+                    in: activeImage,
+                    phrases: phrases
+                )
                 await textMaskDetector.releaseSession()
 
                 guard let detection else {
                     await MainActor.run {
                         isProcessing = false
-                        alertMessage = "Không tìm thấy \"\(vietnamesePrompt)\" trong ảnh. Hãy thử mô tả đơn giản hơn (vd: người, xe, cây, túi)."
+                        alertMessage =
+                            "Không tìm thấy \"\(vietnamesePrompt)\" trong ảnh. " +
+                            "Hãy thử mô tả đơn giản hơn (vd: người, xe, cây, túi)."
                     }
                     return
                 }
@@ -497,7 +587,8 @@ struct ContentView: View {
 
                 await MainActor.run {
                     isProcessing = false
-                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    guard sessionOriginal === originalImage,
+                          token == currentImageToken else { return }
                     for m in finalMasks {
                         detectedMasks.append(m)
                         undoStack.append(.objectMask)
@@ -517,7 +608,8 @@ struct ContentView: View {
     private func runAddObjectByVietnameseText() {
         guard let activeImage = currentImage, !isProcessing else { return }
         guard hasAnyMask else {
-            alertMessage = "Hãy dùng Tô nét hoặc Khoanh vùng vị trí bạn muốn thêm vật thể trước."
+            alertMessage =
+                "Hãy dùng Tô nét hoặc Khoanh vùng vị trí bạn muốn thêm vật thể trước."
             return
         }
 
@@ -528,30 +620,39 @@ struct ContentView: View {
 
         let promptEn = ViToEnTranslator.translateForGeneration(vietnamesePrompt)
         guard !promptEn.isEmpty else {
-            alertMessage = "Vui lòng nhập mô tả vật thể cần thêm (ví dụ: con mèo trắng, tách cà phê)."
+            alertMessage =
+                "Vui lòng nhập mô tả vật thể cần thêm (ví dụ: con mèo trắng, ly cà phê)."
             return
         }
 
         let strokesToApply = strokes
         let masksToApply = detectedMasks
         let sessionOriginal = originalImage
+        let creativity = sdCreativity
+        let computePref = sdModelManager.computePreference
+        let cancelToken = SDGenerationCancelToken()
+        activeCancelToken = cancelToken
 
-        processingMessage = "Đang chuẩn bị AI tạo vật thể..."
+        processingMessage = "Đang giải phóng RAM & nạp AI..."
         isProcessing = true
+        UIApplication.shared.isIdleTimerDisabled = true
 
         Task {
             do {
-                // Giải phóng toàn bộ ONNX session trước khi chạy Core ML Stable Diffusion để an toàn RAM 4GB
                 await objectDetector.releaseSessions()
                 await objectDetector.invalidateCache()
                 await textMaskDetector.releaseSession()
+                await inpainter.releaseSession()
 
                 let result = try await objectAdder.addObject(
                     to: activeImage,
                     strokes: strokesToApply,
                     objectMasks: masksToApply,
                     englishPrompt: promptEn,
-                    modelDirectoryURL: modelURL
+                    modelDirectoryURL: modelURL,
+                    creativity: creativity,
+                    computePreference: computePref,
+                    cancelToken: cancelToken
                 ) { step, total in
                     Task { @MainActor in
                         processingMessage = "Đang vẽ vật thể (\(step + 1)/\(total))..."
@@ -559,6 +660,8 @@ struct ContentView: View {
                 }
 
                 await MainActor.run {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    activeCancelToken = nil
                     guard sessionOriginal === originalImage else {
                         isProcessing = false
                         return
@@ -577,7 +680,12 @@ struct ContentView: View {
                 }
             } catch {
                 await MainActor.run {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    activeCancelToken = nil
                     isProcessing = false
+                    if case SDAdderError.cancelled = error {
+                        return
+                    }
                     alertMessage = "Lỗi tạo vật thể: \(error.localizedDescription)"
                 }
             }
@@ -591,7 +699,9 @@ struct ContentView: View {
                 guard let data = try await item.loadTransferable(type: Data.self),
                       let uiImage = UIImage(data: data) else {
                     await MainActor.run {
-                        alertMessage = "Không thể đọc dữ liệu ảnh. Nếu ảnh nằm trên iCloud, hãy kiểm tra kết nối mạng."
+                        alertMessage =
+                            "Không thể đọc dữ liệu ảnh. Nếu ảnh nằm trên iCloud, " +
+                            "hãy kiểm tra kết nối mạng."
                     }
                     return
                 }
@@ -690,13 +800,16 @@ struct ContentView: View {
                 )
                 await MainActor.run {
                     isProcessing = false
-                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    guard sessionOriginal === originalImage,
+                          token == currentImageToken else { return }
                     if let detected {
                         detectedMasks.append(detected)
                         undoStack.append(.objectMask)
                         clearRedoHistory()
                     } else {
-                        alertMessage = "Không tách được vật thể tại điểm này. Hãy thử khoanh tròn quanh vật thể hoặc chuyển sang Tô nét."
+                        alertMessage =
+                            "Không tách được vật thể tại điểm này. " +
+                            "Hãy thử khoanh tròn hoặc chuyển sang Tô nét."
                     }
                 }
             } catch {
@@ -725,13 +838,16 @@ struct ContentView: View {
                 )
                 await MainActor.run {
                     isProcessing = false
-                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    guard sessionOriginal === originalImage,
+                          token == currentImageToken else { return }
                     if let detected {
                         detectedMasks.append(detected)
                         undoStack.append(.objectMask)
                         clearRedoHistory()
                     } else {
-                        alertMessage = "Không tách được vật thể trong vùng khoanh. Hãy thử khoanh gọn lại hoặc chuyển sang Tô nét."
+                        alertMessage =
+                            "Không tách được vật thể trong vùng khoanh. " +
+                            "Hãy thử khoanh gọn lại hoặc chuyển sang Tô nét."
                     }
                 }
             } catch {
@@ -814,7 +930,8 @@ struct ContentView: View {
                     if success {
                         alertMessage = "Đã lưu ảnh vào Thư viện!"
                     } else {
-                        alertMessage = "Lỗi lưu ảnh: \(error?.localizedDescription ?? "Không xác định")"
+                        let desc = error?.localizedDescription ?? "Không xác định"
+                        alertMessage = "Lỗi lưu ảnh: \(desc)"
                     }
                 }
             }
@@ -828,7 +945,10 @@ struct ContentView: View {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
-        let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let size = CGSize(
+            width: image.size.width * image.scale,
+            height: image.size.height * image.scale
+        )
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
         }
