@@ -1,0 +1,57 @@
+name: Build Android 10 ARM APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ONNX models exist
+        run: |
+          for f in migan_pipeline_v2.onnx lama_fp32.onnx \
+                   mobile_sam_image_encoder.onnx \
+                   sam_mask_decoder_single.onnx; do
+            if [ ! -f "Resources/$f" ]; then
+              echo "Missing model: Resources/$f"
+              exit 1
+            fi
+          done
+          ls -lh Resources/
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 35 SDK & Build Tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build Debug APK (ARM64 & ARMv7)
+        run: |
+          gradle -p android assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagicEraser-Android10-ARM-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
