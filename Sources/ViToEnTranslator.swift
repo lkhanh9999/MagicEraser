@@ -1,17 +1,23 @@
 import Foundation
 
 enum ViToEnTranslator {
-    // Chuẩn hóa tiếng Việt (xử lý cả có dấu và không dấu)
     private static func normalize(_ input: String) -> String {
         let lower = input.lowercased()
             .replacingOccurrences(of: "đ", with: "d")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let folded = lower.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
-        let tokens = folded.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        let folded = lower.folding(
+            options: .diacriticInsensitive,
+            locale: Locale(identifier: "en_US_POSIX")
+        )
+        let cleaned = folded.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        let tokens = String(cleaned)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
         return tokens.joined(separator: " ")
     }
 
-    // Cụm từ dài ưu tiên khớp trước
     private static let phraseEntries: [(vi: String, en: String)] = {
         let raw: [(String, String)] = [
             // Người & bộ phận
@@ -56,16 +62,32 @@ enum ViToEnTranslator {
             ("thuyen", "boat"),
             ("tau thuyen", "boat"),
 
-            // Đồ vật, rác, ngoại cảnh
+            // Đồ ăn & thức uống
+            ("ly ca phe", "coffee cup"),
+            ("coc ca phe", "coffee cup"),
+            ("tach ca phe", "coffee cup"),
+            ("ca phe", "coffee"),
+            ("ly tra sua", "bubble tea cup"),
+            ("tra sua", "bubble tea"),
+            ("banh kem", "birthday cake"),
+            ("banh ngot", "cake"),
+            ("banh mi", "bread"),
+            ("qua tao", "apple"),
+            ("qua cam", "orange fruit"),
+            ("trai cay", "fruit"),
+            ("bat pho", "bowl of noodle soup"),
+            ("dia com", "plate of food"),
+            ("ly ruou vang", "wine glass"),
+            ("chai ruou", "wine bottle"),
+            ("chai nuoc", "water bottle"),
+            ("ly nuoc", "glass of water"),
+
+            // Đồ vật, nội thất, phụ kiện
             ("thung rac", "trash can"),
             ("tui ni long", "plastic bag"),
             ("tui xach", "handbag"),
             ("ba lo", "backpack"),
             ("va li", "suitcase"),
-            ("chai nuoc", "water bottle"),
-            ("ly ca phe", "coffee cup"),
-            ("coc ca phe", "coffee cup"),
-            ("tach ca phe", "coffee cup"),
             ("cai coc", "cup"),
             ("cai chen", "bowl"),
             ("cai bat", "bowl"),
@@ -78,18 +100,27 @@ enum ViToEnTranslator {
             ("dong ho", "watch"),
             ("mu bao hiem", "helmet"),
             ("non bao hiem", "helmet"),
+            ("vuong mien", "crown"),
+            ("vong hoa", "flower crown"),
             ("cai mu", "hat"),
             ("cai non", "hat"),
+            ("non la", "conical hat"),
             ("cai o", "umbrella"),
             ("cay du", "umbrella"),
             ("doi giay", "shoes"),
             ("quan ao", "clothes"),
             ("ao khoac", "jacket"),
+            ("ao dai", "vietnamese ao dai dress"),
             ("cai ban", "table"),
             ("cai ghe", "chair"),
             ("ghe sofa", "sofa"),
             ("cai giuong", "bed"),
             ("cai goi", "pillow"),
+            ("den long", "lantern"),
+            ("den ngu", "table lamp"),
+            ("ngon nen", "candle"),
+            ("quyen sach", "book"),
+            ("cuon sach", "book"),
             ("cua so", "window"),
             ("cua ra vao", "door"),
             ("hang rao", "fence"),
@@ -101,14 +132,31 @@ enum ViToEnTranslator {
 
             // Thiên nhiên & động vật
             ("con meo", "cat"),
+            ("chu meo", "cat"),
+            ("meo muop", "tabby cat"),
+            ("meo con", "kitten"),
             ("con cho", "dog"),
+            ("chu cho", "dog"),
+            ("cho con", "puppy"),
+            ("cho corgi", "corgi dog"),
+            ("con tho", "rabbit"),
             ("con chim", "bird"),
             ("con ca", "fish"),
+            ("ca chep", "koi fish"),
             ("con ngua", "horse"),
             ("con bo", "cow"),
             ("con buom", "butterfly"),
-            ("bong hoa", "flower"),
+            ("binh hoa", "vase of flowers"),
+            ("lo hoa", "vase of flowers"),
+            ("chau hoa", "potted flowers"),
+            ("chau cay", "potted plant"),
+            ("cay thong noel", "christmas tree"),
+            ("cay thong", "pine tree"),
+            ("hoa anh dao", "cherry blossoms"),
+            ("hoa huong duong", "sunflower"),
+            ("hoa sen", "lotus flower"),
             ("hoa hong", "rose"),
+            ("bong hoa", "flower"),
             ("bo hoa", "bouquet of flowers"),
             ("cay xanh", "green tree"),
             ("cai cay", "tree"),
@@ -117,6 +165,8 @@ enum ViToEnTranslator {
             ("bai co", "grass"),
             ("dam may", "cloud"),
             ("bau troi", "sky"),
+            ("cau vong", "rainbow"),
+            ("phao hoa", "fireworks"),
             ("mat troi", "sun"),
             ("mat trang", "moon"),
             ("ngon nui", "mountain"),
@@ -136,6 +186,7 @@ enum ViToEnTranslator {
             ("anh sang", "light"),
             ("ngon lua", "fire"),
             ("khoi", "smoke"),
+            ("tuyet roi", "falling snow"),
 
             // Màu sắc & tính từ
             ("mau trang", "white"),
@@ -165,12 +216,16 @@ enum ViToEnTranslator {
             ("to", "big"),
             ("dep", "beautiful"),
             ("de thuong", "cute"),
+            ("dang yeu", "cute"),
             ("co dien", "vintage"),
             ("hien dai", "modern"),
             ("chan thuc", "realistic"),
             ("ngoai troi", "outdoor"),
             ("ban dem", "night"),
-            ("hoang hon", "sunset")
+            ("hoang hon", "sunset"),
+            ("dang ngoi", "sitting"),
+            ("dang ngu", "sleeping"),
+            ("dang bay", "flying")
         ]
         return raw
             .map { (normalize($0.0), $0.1) }
@@ -179,12 +234,12 @@ enum ViToEnTranslator {
 
     private static let fillerWords: Set<String> = [
         "xoa", "bo", "hay", "giup", "toi", "lam", "on", "them", "vao", "dat",
-        "mot", "nhung", "cac", "cai", "chiec", "con", "buc", "tam", "o", "tai",
-        "tren", "duoi", "ben", "canh", "trong", "ngoai", "giua", "phai", "trai",
-        "phia", "dang", "dung", "ngoi", "nam", "chay", "di", "va", "voi", "cua"
+        "mot", "nhung", "cac", "cai", "chiec", "con", "chu", "be", "buc", "tam",
+        "o", "tai", "tren", "duoi", "ben", "canh", "trong", "ngoai", "giua",
+        "phai", "trai", "phia", "dang", "dung", "ngoi", "nam", "chay", "di",
+        "va", "voi", "cua", "mau", "cho", "len", "xuong"
     ]
 
-    /// Dùng cho CLIPSeg (tìm & xoá nhiều vật thể cách nhau bằng dấu phẩy)
     static func translateForDetection(_ input: String) -> [String] {
         let separators = CharacterSet(charactersIn: ",;\n")
         let rawParts = input
@@ -193,25 +248,25 @@ enum ViToEnTranslator {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        let parts = rawParts.isEmpty ? [input.trimmingCharacters(in: .whitespacesAndNewlines)] : rawParts
+        let parts = rawParts.isEmpty
+            ? [input.trimmingCharacters(in: .whitespacesAndNewlines)]
+            : rawParts
         return parts.compactMap { part in
             let translated = translatePhrase(part)
             return translated.isEmpty ? nil : translated
         }
     }
 
-    /// Dùng cho Core ML Stable Diffusion (thêm vật thể)
     static func translateForGeneration(_ input: String) -> String {
         let base = translatePhrase(input)
         guard !base.isEmpty else { return "" }
-        return "\(base), realistic photo, natural lighting, detailed, high quality"
+        return "\(base), photorealistic, natural lighting, sharp focus, realistic shadows, high quality"
     }
 
     private static func translatePhrase(_ raw: String) -> String {
         var text = " " + normalize(raw) + " "
         var extracted: [String] = []
 
-        // Thay thế các cụm từ trong từ điển theo thứ tự dài -> ngắn
         for entry in phraseEntries {
             let pattern = " \(entry.vi) "
             if text.contains(pattern) {
@@ -220,7 +275,6 @@ enum ViToEnTranslator {
             }
         }
 
-        // Giữ lại các từ tiếng Anh hoặc danh từ chưa nằm trong từ điển (bỏ từ đệm tiếng Việt)
         let leftover = text
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty && !fillerWords.contains($0) }
@@ -229,8 +283,11 @@ enum ViToEnTranslator {
             return leftover.joined(separator: " ")
         }
 
-        // Đưa tính từ màu sắc lên trước danh từ
-        let colorSet: Set<String> = ["white", "black", "red", "blue", "green", "yellow", "pink", "orange", "purple", "brown", "gray", "small", "large", "big", "cute"]
+        let colorSet: Set<String> = [
+            "white", "black", "red", "blue", "green", "yellow", "pink",
+            "orange", "purple", "brown", "gray", "small", "large", "big",
+            "cute", "beautiful", "vintage", "modern"
+        ]
         let modifiers = extracted.filter { colorSet.contains($0) }
         let nouns = extracted.filter { !colorSet.contains($0) }
         let ordered = modifiers + nouns + leftover
