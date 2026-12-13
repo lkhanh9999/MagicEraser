@@ -1,43 +1,52 @@
-name: Build iOS IPA (macOS 15)
+name: Build MagicEraser IPA (LiveContainer)
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [ main, master ]
 
 jobs:
   build-ipa:
     runs-on: macos-15
-
     steps:
-      - name: Checkout repository
+      - name: Checkout repo
         uses: actions/checkout@v4
         with:
           lfs: true
 
-      - name: Select Xcode 16.4
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '16.4'
-
-      - name: Setup Assets.xcassets if missing
+      - name: Generate AppIcon (1024x1024)
         run: |
-          if [ ! -d "Assets.xcassets" ]; then
-            mkdir -p Assets.xcassets/AppIcon.appiconset
-            cat > Assets.xcassets/Contents.json << 'EOF'
+          cat << 'EOF' > /tmp/make_icon.swift
+          import Foundation
+          import CoreGraphics
+          import ImageIO
+          import UniformTypeIdentifiers
+
+          let fm = FileManager.default
+          let root = URL(fileURLWithPath: fm.currentDirectoryPath)
+          let assetsDir = root.appendingPathComponent("Assets.xcassets", isDirectory: true)
+          let iconSetDir = assetsDir.appendingPathComponent("AppIcon.appiconset", isDirectory: true)
+          try fm.createDirectory(at: iconSetDir, withIntermediateDirectories: true)
+
+          let assetsJSON = """
           {
             "info" : {
               "author" : "xcode",
               "version" : 1
             }
           }
-          EOF
-            cat > Assets.xcassets/AppIcon.appiconset/Contents.json << 'EOF'
+          """
+          try assetsJSON.write(
+              to: assetsDir.appendingPathComponent("Contents.json"),
+              atomically: true,
+              encoding: .utf8
+          )
+
+          let appIconJSON = """
           {
             "images" : [
               {
+                "filename" : "AppIcon.png",
                 "idiom" : "universal",
                 "platform" : "ios",
                 "size" : "1024x1024"
@@ -48,172 +57,157 @@ jobs:
               "version" : 1
             }
           }
-          EOF
-          fi
-
-      - name: Setup Packages/OnnxRuntimeLocal if missing
-        run: |
-          if [ ! -d "Packages/OnnxRuntimeLocal" ]; then
-            mkdir -p Packages
-            git clone --depth 1 https://github.com/FutureWorkshops/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal \
-              || git clone --depth 1 https://github.com/botforge-pro/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal \
-              || git clone --depth 1 https://github.com/TypeWhisper/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal
-
-            curl -fL "https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip \
-              || curl -fL "https://onnxruntimepackages.z14.web.core.windows.net/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip
-
-            mkdir -p /tmp/ort_extract
-            unzip -q /tmp/ort_ios.zip -d /tmp/ort_extract
-            XC_PATH=$(find /tmp/ort_extract -maxdepth 4 -name "onnxruntime.xcframework" -type d | head -n 1)
-            if [ -z "$XC_PATH" ]; then
-              echo "Không tìm thấy onnxruntime.xcframework trong archive!"
-              exit 1
-            fi
-            cp -R "$XC_PATH" Packages/OnnxRuntimeLocal/onnxruntime.xcframework
-
-            python3 - << 'PY'
-          import pathlib, re
-
-          pkg_path = pathlib.Path("Packages/OnnxRuntimeLocal/Package.swift")
-          text = pkg_path.read_text(encoding="utf-8")
-
-          def find_matching_paren(src, open_idx):
-              depth = 0
-              in_str = False
-              esc = False
-              for i in range(open_idx, len(src)):
-                  ch = src[i]
-                  if esc:
-                      esc = False
-                      continue
-                  if ch == "\\" and in_str:
-                      esc = True
-                      continue
-                  if ch == '"':
-                      in_str = not in_str
-                      continue
-                  if in_str:
-                      continue
-                  if ch == "(":
-                      depth += 1
-                  elif ch == ")":
-                      depth -= 1
-                      if depth == 0:
-                          return i + 1
-              return len(src)
-
-          # 1. Cắt giữ phần đầu đến hết khối `let package = Package(...)`
-          m_pkg = re.search(r'let\s+package\s*=\s*Package\s*\(', text)
-          if not m_pkg:
-              raise RuntimeError("Không tìm thấy `let package = Package(`")
-          pkg_end = find_matching_paren(text, text.find("(", m_pkg.start()))
-          text = text[:pkg_end]
-
-          # 2. Gỡ bỏ các library / target không dùng (extensions & tests)
-          for target_name in [
-              "onnxruntime_extensions",
-              "OnnxRuntimeExtensions",
-              "OnnxRuntimeExtensionsTests",
-              "OnnxRuntimeBindingsTests",
-          ]:
-              pattern = re.compile(
-                  r'(?:Target)?\.(?:library|target|testTarget|binaryTarget)\s*\(\s*name:\s*"'
-                  + re.escape(target_name)
-                  + r'"'
-              )
-              while True:
-                  m = pattern.search(text)
-                  if not m:
-                      break
-                  open_paren = text.find("(", m.start())
-                  call_end = find_matching_paren(text, open_paren)
-                  tail = text[call_end:]
-                  m_comma = re.match(r'\s*,', tail)
-                  if m_comma:
-                      call_end += m_comma.end()
-                  text = text[:m.start()] + text[call_end:]
-
-          text = re.sub(r'\[\s*,', '[', text)
-          text = re.sub(r',\s*,', ',', text)
-          text = re.sub(r',\s*\]', '\n    ]', text)
-
-          # 3. Gắn binaryTarget local vào cuối file
-          text += """
-
-          package.targets.append(
-              Target.binaryTarget(
-                  name: "onnxruntime",
-                  path: "onnxruntime.xcframework"
-              )
-          )
           """
+          try appIconJSON.write(
+              to: iconSetDir.appendingPathComponent("Contents.json"),
+              atomically: true,
+              encoding: .utf8
+          )
 
-          pkg_path.write_text(text, encoding="utf-8")
-          print("----- Patched Package.swift -----")
-          print(text)
-          PY
-          fi
+          let side = 1024
+          let size = CGFloat(side)
+          let cs = CGColorSpaceCreateDeviceRGB()
+          let bi = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+          guard let ctx = CGContext(
+              data: nil, width: side, height: side,
+              bitsPerComponent: 8, bytesPerRow: side * 4,
+              space: cs, bitmapInfo: bi
+          ) else { fatalError("CGContext failed") }
 
-      - name: Download ONNX models & tokenizer resources if missing
-        run: |
-          mkdir -p Resources
-          if [ ! -f "Resources/migan_pipeline_v2.onnx" ]; then
-            curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o "Resources/migan_pipeline_v2.onnx"
-          fi
-          if [ ! -f "Resources/lama_fp32.onnx" ]; then
-            curl -fL "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" -o "Resources/lama_fp32.onnx"
-          fi
-          if [ ! -f "Resources/mobile_sam_image_encoder.onnx" ]; then
-            curl -fL "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" -o "Resources/mobile_sam_image_encoder.onnx"
-          fi
-          if [ ! -f "Resources/sam_mask_decoder_single.onnx" ]; then
-            curl -fL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx" -o "Resources/sam_mask_decoder_single.onnx"
-          fi
-          if [ ! -f "Resources/clipseg_rd64_quantized.onnx" ]; then
-            curl -fL "https://huggingface.co/Xenova/clipseg-rd64-refined/resolve/main/onnx/model_uint8.onnx" -o "Resources/clipseg_rd64_quantized.onnx"
-          fi
-          if [ ! -f "Resources/clipseg_vocab.json" ]; then
-            curl -fL "https://huggingface.co/Xenova/clipseg-rd64-refined/resolve/main/vocab.json" -o "Resources/clipseg_vocab.json"
-          fi
-          if [ ! -f "Resources/clipseg_merges.txt" ]; then
-            curl -fL "https://huggingface.co/Xenova/clipseg-rd64-refined/resolve/main/merges.txt" -o "Resources/clipseg_merges.txt"
-          fi
-          ls -lh Resources/
+          ctx.translateBy(x: 0, y: size)
+          ctx.scaleBy(x: 1, y: -1)
+
+          let bgColors = [
+              CGColor(red: 0.09, green: 0.25, blue: 0.68, alpha: 1.0),
+              CGColor(red: 0.23, green: 0.35, blue: 0.90, alpha: 1.0),
+              CGColor(red: 0.52, green: 0.22, blue: 0.85, alpha: 1.0)
+          ] as CFArray
+          if let g = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 0.5, 1.0]) {
+              ctx.drawLinearGradient(
+                  g, start: .zero, end: CGPoint(x: size, y: size),
+                  options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+              )
+          }
+
+          let glowColors = [
+              CGColor(red: 0.55, green: 0.92, blue: 1.0, alpha: 0.42),
+              CGColor(red: 0.55, green: 0.92, blue: 1.0, alpha: 0.0)
+          ] as CFArray
+          if let glow = CGGradient(colorsSpace: cs, colors: glowColors, locations: [0.0, 1.0]) {
+              let c = CGPoint(x: 660, y: 350)
+              ctx.drawRadialGradient(
+                  glow, startCenter: c, startRadius: 10,
+                  endCenter: c, endRadius: 360, options: []
+              )
+          }
+
+          ctx.saveGState()
+          ctx.setShadow(
+              offset: CGSize(width: 0, height: 12),
+              blur: 28,
+              color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.28)
+          )
+          ctx.setLineCap(.round)
+          ctx.setLineWidth(82)
+          ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+          ctx.beginPath()
+          ctx.move(to: CGPoint(x: 245, y: 780))
+          ctx.addLine(to: CGPoint(x: 605, y: 420))
+          ctx.strokePath()
+          ctx.restoreGState()
+
+          ctx.saveGState()
+          ctx.setLineCap(.round)
+          ctx.setLineWidth(82)
+          ctx.setStrokeColor(CGColor(red: 0.99, green: 0.83, blue: 0.30, alpha: 1))
+          ctx.beginPath()
+          ctx.move(to: CGPoint(x: 530, y: 495))
+          ctx.addLine(to: CGPoint(x: 605, y: 420))
+          ctx.strokePath()
+          ctx.restoreGState()
+
+          func drawSparkle(cx: CGFloat, cy: CGFloat, r: CGFloat, color: CGColor) {
+              let c = r * 0.11
+              ctx.saveGState()
+              ctx.setShadow(
+                  offset: CGSize(width: 0, height: 6),
+                  blur: 18,
+                  color: CGColor(red: 1, green: 1, blue: 1, alpha: 0.35)
+              )
+              ctx.setFillColor(color)
+              ctx.beginPath()
+              ctx.move(to: CGPoint(x: cx, y: cy - r))
+              ctx.addQuadCurve(
+                  to: CGPoint(x: cx + r, y: cy),
+                  control: CGPoint(x: cx + c, y: cy - c)
+              )
+              ctx.addQuadCurve(
+                  to: CGPoint(x: cx, y: cy + r),
+                  control: CGPoint(x: cx + c, y: cy + c)
+              )
+              ctx.addQuadCurve(
+                  to: CGPoint(x: cx - r, y: cy),
+                  control: CGPoint(x: cx - c, y: cy + c)
+              )
+              ctx.addQuadCurve(
+                  to: CGPoint(x: cx, y: cy - r),
+                  control: CGPoint(x: cx - c, y: cy - c)
+              )
+              ctx.closePath()
+              ctx.fillPath()
+              ctx.restoreGState()
+          }
+
+          let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+          let gold = CGColor(red: 1, green: 0.93, blue: 0.55, alpha: 1)
+          drawSparkle(cx: 695, cy: 315, r: 135, color: white)
+          drawSparkle(cx: 430, cy: 290, r: 70, color: gold)
+          drawSparkle(cx: 760, cy: 560, r: 58, color: white)
+
+          let outURL = iconSetDir.appendingPathComponent("AppIcon.png")
+          guard let img = ctx.makeImage(),
+                let dest = CGImageDestinationCreateWithURL(
+                    outURL as CFURL,
+                    UTType.png.identifier as CFString,
+                    1,
+                    nil
+                ) else {
+              fatalError("Cannot write AppIcon.png")
+          }
+          CGImageDestinationAddImage(dest, img, nil)
+          guard CGImageDestinationFinalize(dest) else { fatalError("Finalize failed") }
+          print("Created AppIcon.png successfully")
+          EOF
+          swift /tmp/make_icon.swift
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode Project
+      - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Resolve Swift Packages
-        run: xcodebuild -resolvePackageDependencies -project MagicEraser.xcodeproj -scheme MagicEraser
-
-      - name: Build Release App (arm64, unsigned)
+      - name: Build unsigned .app
         run: |
-          xcodebuild clean build \
-            -project MagicEraser.xcodeproj \
+          xcodebuild -project MagicEraser.xcodeproj \
             -scheme MagicEraser \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGN_IDENTITY="" \
+            build
 
-      - name: Package Unsigned IPA
+      - name: Package IPA for LiveContainer
         run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MagicEraser.app"
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/MagicEraser.app Payload/
-          zip -qry MagicEraser-unsigned.ipa Payload
-          ls -lh MagicEraser-unsigned.ipa
+          cp -R "$APP_PATH" Payload/
+          zip -qry MagicEraser.ipa Payload
 
-      - name: Upload IPA Artifact
+      - name: Upload MagicEraser.ipa
         uses: actions/upload-artifact@v4
         with:
-          name: MagicEraser-IPA
-          path: MagicEraser-unsigned.ipa
-          retention-days: 14
+          name: MagicEraser-LiveContainer-IPA
+          path: MagicEraser.ipa
