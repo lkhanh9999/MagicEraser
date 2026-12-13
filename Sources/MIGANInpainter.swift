@@ -82,24 +82,37 @@ actor SAMObjectDetector {
 
     private func getDecoderSession() throws -> ORTSession {
         if let decoderSession { return decoderSession }
-        guard let path = Bundle.main.path(forResource: "sam_mask_decoder_single", ofType: "onnx") else {
+        guard let path = Bundle.main.path(
+            forResource: "sam_mask_decoder_single",
+            ofType: "onnx"
+        ) else {
             throw InpainterError.modelNotFound("sam_mask_decoder_single")
         }
         let options = try ORTSessionOptions()
         try options.setGraphOptimizationLevel(.all)
-        let session = try ORTSession(env: try getEnv(), modelPath: path, sessionOptions: options)
+        let session = try ORTSession(
+            env: try getEnv(),
+            modelPath: path,
+            sessionOptions: options
+        )
         self.decoderSession = session
         return session
     }
 
     private func ensureEmbeddings(for image: UIImage, imageID: UUID) throws -> (Data, Int, Int) {
-        if cachedImageID == imageID, let data = cachedEmbeddingData, cachedEncWidth > 0, cachedEncHeight > 0 {
+        if cachedImageID == imageID,
+           let data = cachedEmbeddingData,
+           cachedEncWidth > 0,
+           cachedEncHeight > 0 {
             return (data, cachedEncWidth, cachedEncHeight)
         }
 
         decoderSession = nil
 
-        guard let encoderPath = Bundle.main.path(forResource: "mobile_sam_image_encoder", ofType: "onnx") else {
+        guard let encoderPath = Bundle.main.path(
+            forResource: "mobile_sam_image_encoder",
+            ofType: "onnx"
+        ) else {
             throw InpainterError.modelNotFound("mobile_sam_image_encoder")
         }
 
@@ -121,7 +134,11 @@ actor SAMObjectDetector {
 
         let options = try ORTSessionOptions()
         try options.setGraphOptimizationLevel(.all)
-        let encoderSession = try ORTSession(env: try getEnv(), modelPath: encoderPath, sessionOptions: options)
+        let encoderSession = try ORTSession(
+            env: try getEnv(),
+            modelPath: encoderPath,
+            sessionOptions: options
+        )
 
         let inName = (try? encoderSession.inputNames().first) ?? "input_image"
         let outName = (try? encoderSession.outputNames().first) ?? "image_embeddings"
@@ -280,7 +297,8 @@ actor SAMObjectDetector {
         }
 
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let bitmapInfo =
+            CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let ctx = CGContext(
             data: &rgba,
             width: width,
@@ -311,7 +329,11 @@ actor SAMObjectDetector {
         array.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
-    private func buildDetectedMask(fromLogits data: Data, width: Int, height: Int) throws -> DetectedObjectMask? {
+    private func buildDetectedMask(
+        fromLogits data: Data,
+        width: Int,
+        height: Int
+    ) throws -> DetectedObjectMask? {
         let count = width * height
         guard data.count >= count * MemoryLayout<Float>.size else {
             throw InpainterError.inferenceFailed("Kích thước mask MobileSAM không hợp lệ.")
@@ -358,7 +380,10 @@ actor SAMObjectDetector {
             throw InpainterError.imageProcessingFailed
         }
 
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue |
+                CGBitmapInfo.byteOrder32Big.rawValue
+        )
         guard let cgImage = CGImage(
             width: width,
             height: height,
@@ -392,6 +417,11 @@ actor MIGANInpainter {
     private var activeModel: InpaintingModel?
     private var activeSession: ORTSession?
 
+    func releaseSession() {
+        activeSession = nil
+        activeModel = nil
+    }
+
     private func getSession(for model: InpaintingModel) throws -> ORTSession {
         if let activeSession, activeModel == model {
             return activeSession
@@ -400,7 +430,10 @@ actor MIGANInpainter {
         activeSession = nil
         activeModel = nil
 
-        guard let modelPath = Bundle.main.path(forResource: model.resourceName, ofType: "onnx") else {
+        guard let modelPath = Bundle.main.path(
+            forResource: model.resourceName,
+            ofType: "onnx"
+        ) else {
             throw InpainterError.modelNotFound(model.resourceName)
         }
 
@@ -415,7 +448,11 @@ actor MIGANInpainter {
         let options = try ORTSessionOptions()
         try options.setGraphOptimizationLevel(.all)
 
-        let session = try ORTSession(env: ortEnv, modelPath: modelPath, sessionOptions: options)
+        let session = try ORTSession(
+            env: ortEnv,
+            modelPath: modelPath,
+            sessionOptions: options
+        )
         self.activeModel = model
         self.activeSession = session
         return session
@@ -501,14 +538,23 @@ actor MIGANInpainter {
         let dilateRadius = objectMasks.isEmpty
             ? max(2, Int(round(CGFloat(width) * 0.004)))
             : max(6, Int(round(CGFloat(width) * 0.012)))
-        let dilatedErase = dilateMaskBytes(eraseFlags, width: width, height: height, radius: dilateRadius)
+        let dilatedErase = dilateMaskBytes(
+            eraseFlags,
+            width: width,
+            height: height,
+            radius: dilateRadius
+        )
 
         var miganMaskBytes = [UInt8](repeating: 255, count: pixelCount)
         for i in 0..<pixelCount {
             miganMaskBytes[i] = dilatedErase[i] > 0 ? 0 : 255
         }
 
-        let imageTensorData = try makeNCHWUInt8RGBData(from: workImage, width: width, height: height)
+        let imageTensorData = try makeNCHWUInt8RGBData(
+            from: workImage,
+            width: width,
+            height: height
+        )
         let maskTensorData = Data(miganMaskBytes)
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
@@ -539,7 +585,11 @@ actor MIGANInpainter {
         let aiResult = try makeUIImage(fromNCHWUInt8Data: outputData, width: width, height: height)
 
         if needsDownscale {
-            let maskOverlay = try makeMaskOverlayImage(fromEraseBytes: dilatedErase, width: width, height: height)
+            let maskOverlay = try makeMaskOverlayImage(
+                fromEraseBytes: dilatedErase,
+                width: width,
+                height: height
+            )
             return autoreleasepool {
                 compositeCrop(
                     aiCropResult: aiResult,
@@ -563,7 +613,11 @@ actor MIGANInpainter {
         objectMasks: [DetectedObjectMask]
     ) throws -> UIImage {
         let modelSide = 512
-        let cropRect = computeLaMaCropRect(imageSize: fullResImage.size, strokes: strokes, objectMasks: objectMasks)
+        let cropRect = computeLaMaCropRect(
+            imageSize: fullResImage.size,
+            strokes: strokes,
+            objectMasks: objectMasks
+        )
 
         guard let fullCG = fullResImage.cgImage,
               let croppedCG = fullCG.cropping(to: cropRect) else {
@@ -571,7 +625,10 @@ actor MIGANInpainter {
         }
 
         let croppedUI = UIImage(cgImage: croppedCG)
-        let inputImage = resizeExact(croppedUI, targetSize: CGSize(width: modelSide, height: modelSide))
+        let inputImage = resizeExact(
+            croppedUI,
+            targetSize: CGSize(width: modelSide, height: modelSide)
+        )
         let rawMaskImage = renderUnifiedEraseMask(
             size: CGSize(width: modelSide, height: modelSide),
             cropRect: cropRect,
@@ -580,7 +637,11 @@ actor MIGANInpainter {
             objectMasks: objectMasks
         )
 
-        let rawRGBA = try extractRGBAPixels(from: rawMaskImage, width: modelSide, height: modelSide)
+        let rawRGBA = try extractRGBAPixels(
+            from: rawMaskImage,
+            width: modelSide,
+            height: modelSide
+        )
         let pixelCount = modelSide * modelSide
         var eraseFlags = [UInt8](repeating: 0, count: pixelCount)
         for i in 0..<pixelCount {
@@ -588,14 +649,23 @@ actor MIGANInpainter {
         }
 
         let dilateRadius = objectMasks.isEmpty ? 4 : 12
-        let dilatedErase = dilateMaskBytes(eraseFlags, width: modelSide, height: modelSide, radius: dilateRadius)
+        let dilatedErase = dilateMaskBytes(
+            eraseFlags,
+            width: modelSide,
+            height: modelSide,
+            radius: dilateRadius
+        )
 
         var maskFloats = [Float](repeating: 0.0, count: pixelCount)
         for i in 0..<pixelCount {
             maskFloats[i] = dilatedErase[i] > 0 ? 1.0 : 0.0
         }
         let maskTensorData = maskFloats.withUnsafeBufferPointer { Data(buffer: $0) }
-        let imageTensorData = try makeNCHWFloatRGBData(from: inputImage, width: modelSide, height: modelSide)
+        let imageTensorData = try makeNCHWFloatRGBData(
+            from: inputImage,
+            width: modelSide,
+            height: modelSide
+        )
 
         let imageShape: [NSNumber] = [1, 3, NSNumber(value: modelSide), NSNumber(value: modelSide)]
         let maskShape: [NSNumber] = [1, 1, NSNumber(value: modelSide), NSNumber(value: modelSide)]
@@ -628,8 +698,16 @@ actor MIGANInpainter {
         }
 
         let outputData = try resultTensor.tensorData() as Data
-        let aiCropResult = try makeUIImage(fromNCHWFloatData: outputData, width: modelSide, height: modelSide)
-        let maskOverlay = try makeMaskOverlayImage(fromEraseBytes: dilatedErase, width: modelSide, height: modelSide)
+        let aiCropResult = try makeUIImage(
+            fromNCHWFloatData: outputData,
+            width: modelSide,
+            height: modelSide
+        )
+        let maskOverlay = try makeMaskOverlayImage(
+            fromEraseBytes: dilatedErase,
+            width: modelSide,
+            height: modelSide
+        )
 
         return autoreleasepool {
             compositeCrop(
@@ -702,7 +780,12 @@ actor MIGANInpainter {
     }
 
     // MARK: - Mask Dilation & Compositing
-    private func dilateMaskBytes(_ src: [UInt8], width: Int, height: Int, radius: Int) -> [UInt8] {
+    private func dilateMaskBytes(
+        _ src: [UInt8],
+        width: Int,
+        height: Int,
+        radius: Int
+    ) -> [UInt8] {
         guard radius > 0, width > 0, height > 0 else { return src }
         var temp = [UInt8](repeating: 0, count: width * height)
         var dst = [UInt8](repeating: 0, count: width * height)
@@ -782,10 +865,9 @@ actor MIGANInpainter {
                 let lineWidth = max(2.0, fullLineWidth * avgScale)
                 cgCtx.setLineWidth(lineWidth)
 
-                let first = CGPoint(
-                    x: (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX,
-                    y: (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
-                )
+                let fx = (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX
+                let fy = (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
+                let first = CGPoint(x: fx, y: fy)
 
                 if stroke.normalizedPoints.count == 1 {
                     let dotRect = CGRect(
@@ -799,10 +881,9 @@ actor MIGANInpainter {
                     cgCtx.beginPath()
                     cgCtx.move(to: first)
                     for pt in stroke.normalizedPoints.dropFirst() {
-                        cgCtx.addLine(to: CGPoint(
-                            x: (pt.x * fullImageSize.width - cropRect.minX) * scaleX,
-                            y: (pt.y * fullImageSize.height - cropRect.minY) * scaleY
-                        ))
+                        let px = (pt.x * fullImageSize.width - cropRect.minX) * scaleX
+                        let py = (pt.y * fullImageSize.height - cropRect.minY) * scaleY
+                        cgCtx.addLine(to: CGPoint(x: px, y: py))
                     }
                     cgCtx.strokePath()
                 }
@@ -810,7 +891,11 @@ actor MIGANInpainter {
         }
     }
 
-    private func makeMaskOverlayImage(fromEraseBytes bytes: [UInt8], width: Int, height: Int) throws -> UIImage {
+    private func makeMaskOverlayImage(
+        fromEraseBytes bytes: [UInt8],
+        width: Int,
+        height: Int
+    ) throws -> UIImage {
         let count = width * height
         var rgba = [UInt8](repeating: 0, count: count * 4)
         for i in 0..<count where bytes[i] > 0 {
@@ -825,7 +910,10 @@ actor MIGANInpainter {
         guard let provider = CGDataProvider(data: data as CFData) else {
             throw InpainterError.imageProcessingFailed
         }
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue |
+                CGBitmapInfo.byteOrder32Big.rawValue
+        )
         guard let cgImage = CGImage(
             width: width,
             height: height,
@@ -867,7 +955,11 @@ actor MIGANInpainter {
 
         let maskedCropAI = UIGraphicsImageRenderer(size: cropSize, format: format).image { _ in
             alphaMask.draw(in: CGRect(origin: .zero, size: cropSize))
-            aiCropResult.draw(in: CGRect(origin: .zero, size: cropSize), blendMode: .sourceIn, alpha: 1.0)
+            aiCropResult.draw(
+                in: CGRect(origin: .zero, size: cropSize),
+                blendMode: .sourceIn,
+                alpha: 1.0
+            )
         }
 
         let opaqueFormat = UIGraphicsImageRendererFormat()
@@ -933,7 +1025,8 @@ actor MIGANInpainter {
 
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let bitmapInfo =
+            CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         guard let context = CGContext(
             data: &rgba,
@@ -1030,7 +1123,10 @@ actor MIGANInpainter {
             throw InpainterError.imageProcessingFailed
         }
 
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue |
+                CGBitmapInfo.byteOrder32Big.rawValue
+        )
         guard let cgImage = CGImage(
             width: width,
             height: height,
