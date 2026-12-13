@@ -9,6 +9,19 @@ private enum MaskEditType {
     case objectMask
 }
 
+private enum TextActionMode: String, CaseIterable, Identifiable {
+    case removeByText
+    case addByText
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .removeByText: return "Xoá bằng chữ"
+        case .addByText: return "Thêm bằng chữ"
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var selectedItem: PhotosPickerItem?
     @State private var originalImage: UIImage?
@@ -31,12 +44,23 @@ struct ContentView: View {
     @State private var panOffset: CGSize = .zero
     @State private var showOriginalPreview: Bool = false
 
+    @State private var showTextBar: Bool = false
+    @State private var textActionMode: TextActionMode = .removeByText
+    @State private var vietnamesePrompt: String = ""
+    @State private var useSAMRefine: Bool = true
+    @State private var showSDSetupSheet: Bool = false
+    @FocusState private var isPromptFocused: Bool
+
+    @StateObject private var sdModelManager = SDModelManager()
+
     @State private var isProcessing: Bool = false
     @State private var processingMessage: String = ""
     @State private var alertMessage: String?
 
     private let inpainter = MIGANInpainter()
     private let objectDetector = SAMObjectDetector()
+    private let textMaskDetector = TextMaskDetector()
+    private let objectAdder = GenerativeObjectAdder()
     private let maxHistoryCount = 10
 
     private var currentImage: UIImage? {
@@ -92,6 +116,7 @@ struct ContentView: View {
                                 Text(processingMessage)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
                             }
                             .padding(24)
                             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -160,9 +185,19 @@ struct ContentView: View {
 
                 if let activeImage = currentImage {
                     ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showTextBar.toggle()
+                                if !showTextBar { isPromptFocused = false }
+                            }
+                        } label: {
+                            Image(systemName: showTextBar ? "text.bubble.fill" : "text.bubble")
+                        }
+                        .disabled(isProcessing)
+
                         ShareLink(
                             item: Image(uiImage: activeImage),
-                            preview: SharePreview("Ảnh đã xóa vật thể", image: Image(uiImage: activeImage))
+                            preview: SharePreview("Ảnh đã chỉnh sửa", image: Image(uiImage: activeImage))
                         ) {
                             Image(systemName: "square.and.arrow.up")
                         }
@@ -179,6 +214,9 @@ struct ContentView: View {
             }
             .onChange(of: selectedItem) { newItem in
                 loadSelectedPhoto(newItem)
+            }
+            .sheet(isPresented: $showSDSetupSheet) {
+                SDModelSetupView(manager: sdModelManager)
             }
             .alert("Thông báo", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -214,6 +252,11 @@ struct ContentView: View {
 
     private var controlsPanel: some View {
         VStack(spacing: 10) {
+            if showTextBar {
+                vietnamesePromptPanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             Picker("Mô hình AI", selection: $selectedModel) {
                 ForEach(InpaintingModel.allCases) { model in
                     Text(model.displayName).tag(model)
@@ -320,6 +363,225 @@ struct ContentView: View {
         .padding(.vertical, 10)
         .background(.bar)
         .disabled(isProcessing)
+    }
+
+    private var vietnamesePromptPanel: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Hành động văn bản", selection: $textActionMode) {
+                    ForEach(TextActionMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if textActionMode == .removeByText {
+                    Toggle("SAM", isOn: $useSAMRefine)
+                        .toggleStyle(.button)
+                        .font(.caption.weight(.semibold))
+                } else {
+                    Button {
+                        showSDSetupSheet = true
+                    } label: {
+                        Image(systemName: sdModelManager.isInstalled ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .foregroundStyle(sdModelManager.isInstalled ? .green : .orange)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField(
+                    textActionMode == .removeByText
+                        ? "VD: người, xe máy, cột điện..."
+                        : "Tô vùng trước rồi nhập: VD con mèo trắng...",
+                    text: $vietnamesePrompt
+                )
+                .textFieldStyle(.roundedBorder)
+                .submitLabel(.go)
+                .focused($isPromptFocused)
+                .onSubmit {
+                    executeTextAction()
+                }
+
+                if isPromptFocused {
+                    Button {
+                        isPromptFocused = false
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.15), in: Circle())
+                    }
+                }
+
+                Button {
+                    executeTextAction()
+                } label: {
+                    Text(textActionMode == .removeByText ? "Tìm vùng" : "Thêm vào")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(canRunTextAction ? (textActionMode == .removeByText ? Color.orange : Color.purple) : Color.gray.opacity(0.4), in: Capsule())
+                        .foregroundColor(.white)
+                }
+                .disabled(!canRunTextAction)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.top, 4)
+    }
+
+    private var canRunTextAction: Bool {
+        let trimmed = vietnamesePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty && !isProcessing else { return false }
+        if textActionMode == .addByText {
+            return true
+        }
+        return true
+    }
+
+    private func executeTextAction() {
+        isPromptFocused = false
+        switch textActionMode {
+        case .removeByText:
+            detectObjectsByVietnameseText()
+        case .addByText:
+            runAddObjectByVietnameseText()
+        }
+    }
+
+    private func detectObjectsByVietnameseText() {
+        guard let activeImage = currentImage, !isProcessing else { return }
+        let phrases = ViToEnTranslator.translateForDetection(vietnamesePrompt)
+        guard !phrases.isEmpty else {
+            alertMessage = "Vui lòng nhập tên vật thể muốn tìm hoặc xoá (ví dụ: người, xe máy, cột điện)."
+            return
+        }
+
+        let token = currentImageToken
+        let sessionOriginal = originalImage
+        let refineWithSAM = useSAMRefine
+
+        processingMessage = "Đang tìm \"\(vietnamesePrompt)\"..."
+        isProcessing = true
+
+        Task {
+            do {
+                let detection = try await textMaskDetector.detectMask(in: activeImage, phrases: phrases)
+                await textMaskDetector.releaseSession()
+
+                guard let detection else {
+                    await MainActor.run {
+                        isProcessing = false
+                        alertMessage = "Không tìm thấy \"\(vietnamesePrompt)\" trong ảnh. Hãy thử mô tả đơn giản hơn (vd: người, xe, cây, túi)."
+                    }
+                    return
+                }
+
+                var finalMasks: [DetectedObjectMask] = []
+
+                if refineWithSAM && !detection.componentBoxes.isEmpty {
+                    for box in detection.componentBoxes {
+                        if let samMask = try await objectDetector.detectObject(
+                            in: activeImage,
+                            imageID: token,
+                            inNormalizedBox: box
+                        ) {
+                            finalMasks.append(samMask)
+                        }
+                    }
+                }
+
+                if finalMasks.isEmpty {
+                    finalMasks = [detection.mask]
+                }
+
+                await MainActor.run {
+                    isProcessing = false
+                    guard sessionOriginal === originalImage, token == currentImageToken else { return }
+                    for m in finalMasks {
+                        detectedMasks.append(m)
+                        undoStack.append(.objectMask)
+                    }
+                    clearRedoHistory()
+                }
+            } catch {
+                await textMaskDetector.releaseSession()
+                await MainActor.run {
+                    isProcessing = false
+                    alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func runAddObjectByVietnameseText() {
+        guard let activeImage = currentImage, !isProcessing else { return }
+        guard hasAnyMask else {
+            alertMessage = "Hãy dùng Tô nét hoặc Khoanh vùng vị trí bạn muốn thêm vật thể trước."
+            return
+        }
+
+        guard let modelURL = sdModelManager.activeModelURL else {
+            showSDSetupSheet = true
+            return
+        }
+
+        let promptEn = ViToEnTranslator.translateForGeneration(vietnamesePrompt)
+        guard !promptEn.isEmpty else {
+            alertMessage = "Vui lòng nhập mô tả vật thể cần thêm (ví dụ: con mèo trắng, tách cà phê)."
+            return
+        }
+
+        let strokesToApply = strokes
+        let masksToApply = detectedMasks
+        let sessionOriginal = originalImage
+
+        processingMessage = "Đang chuẩn bị AI tạo vật thể..."
+        isProcessing = true
+
+        Task {
+            do {
+                // Giải phóng toàn bộ ONNX session trước khi chạy Core ML Stable Diffusion để an toàn RAM 4GB
+                await objectDetector.releaseSessions()
+                await objectDetector.invalidateCache()
+                await textMaskDetector.releaseSession()
+
+                let result = try await objectAdder.addObject(
+                    to: activeImage,
+                    strokes: strokesToApply,
+                    objectMasks: masksToApply,
+                    englishPrompt: promptEn,
+                    modelDirectoryURL: modelURL
+                ) { step, total in
+                    Task { @MainActor in
+                        processingMessage = "Đang vẽ vật thể (\(step + 1)/\(total))..."
+                    }
+                }
+
+                await MainActor.run {
+                    guard sessionOriginal === originalImage else {
+                        isProcessing = false
+                        return
+                    }
+                    if historyIndex < imageHistory.count - 1 {
+                        imageHistory = Array(imageHistory.prefix(historyIndex + 1))
+                    }
+                    imageHistory.append(result)
+                    if imageHistory.count > maxHistoryCount {
+                        imageHistory.removeFirst()
+                    }
+                    historyIndex = imageHistory.count - 1
+                    currentImageToken = UUID()
+                    clearAllSelections()
+                    isProcessing = false
+                }
+            } catch {
+                await MainActor.run {
+                    isProcessing = false
+                    alertMessage = "Lỗi tạo vật thể: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func loadSelectedPhoto(_ item: PhotosPickerItem?) {
@@ -494,6 +756,7 @@ struct ContentView: View {
         Task {
             do {
                 await objectDetector.releaseSessions()
+                await textMaskDetector.releaseSession()
                 let result = try await inpainter.inpaint(
                     image: activeImage,
                     strokes: strokesToApply,
