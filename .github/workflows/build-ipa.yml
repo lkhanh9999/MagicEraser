@@ -22,9 +22,168 @@ jobs:
         with:
           xcode-version: '16.4'
 
-      - name: Download CLIPSeg quantized ONNX & tokenizer resources
+      - name: Setup Assets.xcassets if missing
+        run: |
+          if [ ! -d "Assets.xcassets" ]; then
+            mkdir -p Assets.xcassets/AppIcon.appiconset
+            cat > Assets.xcassets/Contents.json << 'EOF'
+          {
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+            cat > Assets.xcassets/AppIcon.appiconset/Contents.json << 'EOF'
+          {
+            "images" : [
+              {
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+          fi
+
+      - name: Setup Packages/OnnxRuntimeLocal if missing
+        run: |
+          if [ ! -d "Packages/OnnxRuntimeLocal" ]; then
+            mkdir -p Packages
+            git clone --depth 1 https://github.com/FutureWorkshops/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal \
+              || git clone --depth 1 https://github.com/botforge-pro/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal \
+              || git clone --depth 1 https://github.com/TypeWhisper/onnxruntime-swift-package-manager.git Packages/OnnxRuntimeLocal
+
+            curl -fL "https://github.com/a-ghorbani/pocketpal-ai/releases/download/deps-onnxruntime-c-1.24.3/pod-archive-onnxruntime-c-1.24.3.zip" -o /tmp/ort_ios.zip
+            mkdir -p /tmp/ort_extract
+            unzip -q /tmp/ort_ios.zip -d /tmp/ort_extract
+            XC_PATH=$(find /tmp/ort_extract -maxdepth 4 -name "onnxruntime.xcframework" -type d | head -n 1)
+            if [ -z "$XC_PATH" ]; then
+              echo "Không tìm thấy onnxruntime.xcframework trong archive!"
+              exit 1
+            fi
+            cp -R "$XC_PATH" Packages/OnnxRuntimeLocal/onnxruntime.xcframework
+
+            python3 - << 'PY'
+          import pathlib, re
+
+          pkg_path = pathlib.Path("Packages/OnnxRuntimeLocal/Package.swift")
+          text = pkg_path.read_text(encoding="utf-8")
+
+          def remove_matching_calls(src, markers):
+              for marker in markers:
+                  while True:
+                      idx = src.find(marker)
+                      if idx == -1:
+                          break
+                      # Tìm ngược về dấu '.' mở đầu lời gọi (.library / .target / .testTarget / .binaryTarget)
+                      start = src.rfind(".", 0, idx)
+                      if start == -1:
+                          break
+                      paren_open = src.find("(", start)
+                      if paren_open == -1:
+                          break
+                      depth = 0
+                      in_str = False
+                      esc = False
+                      end = len(src)
+                      for i in range(paren_open, len(src)):
+                          ch = src[i]
+                          if esc:
+                              esc = False
+                              continue
+                          if ch == "\\" and in_str:
+                              esc = True
+                              continue
+                          if ch == '"':
+                              in_str = not in_str
+                              continue
+                          if in_str:
+                              continue
+                          if ch == "(":
+                              depth += 1
+                          elif ch == ")":
+                              depth -= 1
+                              if depth == 0:
+                                  end = i + 1
+                                  break
+                      # Xóa dấu phẩy đứng sau nếu có
+                      tail = src[end:]
+                      m = re.match(r"\s*,", tail)
+                      if m:
+                          end += m.end()
+                      src = src[:start] + src[end:]
+              return src
+
+          # Gỡ bỏ các target extensions/tests để tránh tải từ host lỗi
+          text = remove_matching_calls(text, [
+              'name: "onnxruntime_extensions"',
+              'name: "OnnxRuntimeExtensions"',
+              'name: "OnnxRuntimeExtensionsTests"',
+              'name: "OnnxRuntimeBindingsTests"',
+          ])
+
+          # Thay thế binaryTarget onnxruntime sang local xcframework
+          m = re.search(r'\.binaryTarget\s*\(\s*name:\s*"onnxruntime"\s*,', text)
+          if not m:
+              raise RuntimeError("Không tìm thấy binaryTarget onnxruntime trong Package.swift")
+          start = m.start()
+          paren_open = text.find("(", start)
+          depth = 0
+          in_str = False
+          esc = False
+          end = len(text)
+          for i in range(paren_open, len(text)):
+              ch = text[i]
+              if esc:
+                  esc = False
+                  continue
+              if ch == "\\" and in_str:
+                  esc = True
+                  continue
+              if ch == '"':
+                  in_str = not in_str
+                  continue
+              if in_str:
+                  continue
+              if ch == "(":
+                  depth += 1
+              elif ch == ")":
+                  depth -= 1
+                  if depth == 0:
+                      end = i + 1
+                      break
+
+          replacement = '.binaryTarget(\n            name: "onnxruntime",\n            path: "onnxruntime.xcframework"\n        )'
+          text = text[:start] + replacement + text[end:]
+          # Dọn dấu phẩy dư trước dấu đóng ngoặc vuông ']'
+          text = re.sub(r',\s*\]', '\n    ]', text)
+          pkg_path.write_text(text, encoding="utf-8")
+          print("----- Patched Package.swift -----")
+          print(text)
+          PY
+          fi
+
+      - name: Download ONNX models & tokenizer resources if missing
         run: |
           mkdir -p Resources
+          if [ ! -f "Resources/migan_pipeline_v2.onnx" ]; then
+            curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o "Resources/migan_pipeline_v2.onnx"
+          fi
+          if [ ! -f "Resources/lama_fp32.onnx" ]; then
+            curl -fL "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" -o "Resources/lama_fp32.onnx"
+          fi
+          if [ ! -f "Resources/mobile_sam_image_encoder.onnx" ]; then
+            curl -fL "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" -o "Resources/mobile_sam_image_encoder.onnx"
+          fi
+          if [ ! -f "Resources/sam_mask_decoder_single.onnx" ]; then
+            curl -fL "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx" -o "Resources/sam_mask_decoder_single.onnx"
+          fi
           if [ ! -f "Resources/clipseg_rd64_quantized.onnx" ]; then
             curl -fL "https://huggingface.co/Xenova/clipseg-rd64-refined/resolve/main/onnx/model_uint8.onnx" -o "Resources/clipseg_rd64_quantized.onnx"
           fi
