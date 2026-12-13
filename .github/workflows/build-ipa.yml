@@ -14,6 +14,31 @@ jobs:
         with:
           lfs: true
 
+      - name: Download missing ONNX models
+        run: |
+          mkdir -p Resources
+          if [ ! -f Resources/migan_pipeline_v2.onnx ]; then
+            curl -fL \
+              "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" \
+              -o Resources/migan_pipeline_v2.onnx
+          fi
+          if [ ! -f Resources/lama_fp32.onnx ]; then
+            curl -fL \
+              "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" \
+              -o Resources/lama_fp32.onnx
+          fi
+          if [ ! -f Resources/mobile_sam_image_encoder.onnx ]; then
+            curl -fL \
+              "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" \
+              -o Resources/mobile_sam_image_encoder.onnx
+          fi
+          if [ ! -f Resources/sam_mask_decoder_single.onnx ]; then
+            curl -fL \
+              "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx" \
+              -o Resources/sam_mask_decoder_single.onnx
+          fi
+          ls -lh Resources/
+
       - name: Generate AppIcon (1024x1024)
         run: |
           cat << 'EOF' > /tmp/make_icon.swift
