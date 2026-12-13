@@ -1,18 +1,117 @@
 import UIKit
 import CoreML
+import CoreImage
 import StableDiffusion
+import os
+
+enum SDComputePreference: String, CaseIterable, Identifiable {
+    case neuralEngine
+    case gpuFallback
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .neuralEngine: return "Neural Engine (Nhanh nhất)"
+        case .gpuFallback: return "CPU + GPU (Ổn định RAM cho iOS 16)"
+        }
+    }
+
+    var mlComputeUnits: MLComputeUnits {
+        switch self {
+        case .neuralEngine: return .cpuAndNeuralEngine
+        case .gpuFallback: return .cpuAndGPU
+        }
+    }
+}
+
+enum SDGenerationCreativity: String, CaseIterable, Identifiable {
+    case natural
+    case balanced
+    case creative
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .natural: return "Tự nhiên"
+        case .balanced: return "Cân bằng"
+        case .creative: return "Tự do"
+        }
+    }
+
+    var strength: Float {
+        switch self {
+        case .natural: return 0.84
+        case .balanced: return 0.90
+        case .creative: return 0.95
+        }
+    }
+
+    var stepCount: Int {
+        switch self {
+        case .natural: return 13
+        case .balanced: return 15
+        case .creative: return 18
+        }
+    }
+}
+
+final class SDGenerationCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        let value = cancelled
+        lock.unlock()
+        return value
+    }
+}
+
+enum SDAdderError: LocalizedError {
+    case cancelled
+    case lowMemory(availableMB: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .cancelled:
+            return "Đã hủy tạo vật thể."
+        case .lowMemory(let mb):
+            return "RAM khả dụng còn thấp (\(mb) MB). Hãy đóng bớt app nền rồi thử lại."
+        }
+    }
+}
 
 actor GenerativeObjectAdder {
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    static func availableMemoryMB() -> Int {
+        Int(os_proc_available_memory() / (1024 * 1024))
+    }
+
     func addObject(
         to image: UIImage,
         strokes: [EraseStroke],
         objectMasks: [DetectedObjectMask],
         englishPrompt: String,
         modelDirectoryURL: URL,
-        strength: Float = 0.86,
-        stepCount: Int = 15,
+        creativity: SDGenerationCreativity = .balanced,
+        computePreference: SDComputePreference = .neuralEngine,
+        cancelToken: SDGenerationCancelToken? = nil,
         onProgress: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> UIImage {
+        let freeMB = Self.availableMemoryMB()
+        if freeMB > 0 && freeMB < 650 {
+            throw SDAdderError.lowMemory(availableMB: freeMB)
+        }
+
         let fullResImage = normalizeOrientation(image: image)
         guard fullResImage.size.width > 0, fullResImage.size.height > 0 else {
             throw InpainterError.imageProcessingFailed
@@ -31,10 +130,10 @@ actor GenerativeObjectAdder {
 
         let modelSide = 512
         let croppedUI = UIImage(cgImage: croppedCG)
-        let resized512 = resizeExact(croppedUI, targetSize: CGSize(width: modelSide, height: modelSide))
-        guard let startingCG = resized512.cgImage else {
-            throw InpainterError.imageProcessingFailed
-        }
+        let resized512 = resizeExact(
+            croppedUI,
+            targetSize: CGSize(width: modelSide, height: modelSide)
+        )
 
         let mask512 = renderUnifiedMask(
             size: CGSize(width: modelSide, height: modelSide),
@@ -44,9 +143,21 @@ actor GenerativeObjectAdder {
             objectMasks: objectMasks
         )
 
+        let preparedStartUI = prepareMaskedStartingImage(
+            crop512: resized512,
+            mask512: mask512
+        ) ?? resized512
+
+        guard let startingCG = preparedStartUI.cgImage else {
+            throw InpainterError.imageProcessingFailed
+        }
+
+        if cancelToken?.isCancelled == true {
+            throw SDAdderError.cancelled
+        }
+
         let mlConfig = MLModelConfiguration()
-        // Dùng CPU + Neural Engine giúp tiết kiệm RAM tối đa trên máy 4GB (iPhone 11 Pro Max)
-        mlConfig.computeUnits = .cpuAndNeuralEngine
+        mlConfig.computeUnits = computePreference.mlComputeUnits
 
         var pipeline: StableDiffusionPipeline? = try StableDiffusionPipeline(
             resourcesAt: modelDirectoryURL,
@@ -57,27 +168,41 @@ actor GenerativeObjectAdder {
         )
 
         defer {
+            pipeline?.unloadResources()
             pipeline = nil
         }
 
         guard let activePipeline = pipeline else {
-            throw InpainterError.inferenceFailed("Không khởi tạo được Stable Diffusion Pipeline.")
+            throw InpainterError.inferenceFailed(
+                "Không khởi tạo được Stable Diffusion Pipeline."
+            )
         }
 
         try activePipeline.loadResources()
 
+        if cancelToken?.isCancelled == true {
+            throw SDAdderError.cancelled
+        }
+
         var sdConfig = StableDiffusionPipeline.Configuration(prompt: englishPrompt)
-        sdConfig.negativePrompt = "blurry, deformed, distorted, low quality, artifact, ugly, watermark, text"
+        sdConfig.negativePrompt =
+            "blurry, deformed, distorted, disfigured, bad anatomy, " +
+            "low quality, pixelated, artifact, watermark, text, signature, oversaturated"
         sdConfig.startingImage = startingCG
-        sdConfig.strength = strength
-        sdConfig.stepCount = stepCount
+        sdConfig.strength = creativity.strength
+        sdConfig.stepCount = creativity.stepCount
         sdConfig.guidanceScale = 7.5
+        sdConfig.schedulerType = .dpmSolverMultistepScheduler
         sdConfig.imageCount = 1
         sdConfig.seed = UInt32.random(in: 0..<UInt32.max)
 
         let generated = try activePipeline.generateImages(configuration: sdConfig) { progress in
             onProgress(progress.step, progress.stepCount)
-            return true
+            return !(cancelToken?.isCancelled ?? false)
+        }
+
+        if cancelToken?.isCancelled == true {
+            throw SDAdderError.cancelled
         }
 
         guard let resultCG = generated.compactMap({ $0 }).first else {
@@ -90,9 +215,59 @@ actor GenerativeObjectAdder {
                 generatedCrop: generatedUI,
                 onto: fullResImage,
                 cropRect: cropRect,
-                maskOverlay: mask512
+                maskOverlay512: mask512
             )
         }
+    }
+
+    private func prepareMaskedStartingImage(crop512: UIImage, mask512: UIImage) -> UIImage? {
+        guard let inputCG = crop512.cgImage, let maskCG = mask512.cgImage else { return nil }
+        let inputCI = CIImage(cgImage: inputCG)
+        let extent = inputCI.extent
+
+        let blurredCI = inputCI
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 26.0])
+            .cropped(to: extent)
+
+        let softNoise = CIFilter(name: "CIRandomGenerator")?.outputImage?
+            .cropped(to: extent)
+            .applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 0.25,
+                kCIInputContrastKey: 0.15
+            ])
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.08)
+            ])
+
+        let filledCI: CIImage
+        if let softNoise {
+            filledCI = softNoise.composited(over: blurredCI).cropped(to: extent)
+        } else {
+            filledCI = blurredCI
+        }
+
+        let rawMaskCI = CIImage(cgImage: maskCG)
+        let alphaToGray = rawMaskCI.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ])
+
+        let softMaskCI = alphaToGray
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
+            .cropped(to: extent)
+
+        let blended = filledCI.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: inputCI,
+            kCIInputMaskImageKey: softMaskCI
+        ])
+
+        guard let outCG = ciContext.createCGImage(blended, from: extent) else { return nil }
+        return UIImage(cgImage: outCG)
     }
 
     private func computeCropRect(
@@ -136,7 +311,7 @@ actor GenerativeObjectAdder {
         let centerX = (minX + maxX) / 2
         let centerY = (minY + maxY) / 2
 
-        let desiredSide = max(512.0, max(boxW, boxH) * 1.9)
+        let desiredSide = max(512.0, max(boxW, boxH) * 1.85)
         let side = min(min(w, h), desiredSide)
 
         var originX = centerX - side / 2
@@ -192,10 +367,9 @@ actor GenerativeObjectAdder {
                 let lineWidth = max(2.0, fullLineWidth * avgScale)
                 cgCtx.setLineWidth(lineWidth)
 
-                let first = CGPoint(
-                    x: (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX,
-                    y: (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
-                )
+                let firstX = (stroke.normalizedPoints[0].x * fullImageSize.width - cropRect.minX) * scaleX
+                let firstY = (stroke.normalizedPoints[0].y * fullImageSize.height - cropRect.minY) * scaleY
+                let first = CGPoint(x: firstX, y: firstY)
 
                 if stroke.normalizedPoints.count == 1 {
                     let dotRect = CGRect(
@@ -209,10 +383,9 @@ actor GenerativeObjectAdder {
                     cgCtx.beginPath()
                     cgCtx.move(to: first)
                     for pt in stroke.normalizedPoints.dropFirst() {
-                        cgCtx.addLine(to: CGPoint(
-                            x: (pt.x * fullImageSize.width - cropRect.minX) * scaleX,
-                            y: (pt.y * fullImageSize.height - cropRect.minY) * scaleY
-                        ))
+                        let px = (pt.x * fullImageSize.width - cropRect.minX) * scaleX
+                        let py = (pt.y * fullImageSize.height - cropRect.minY) * scaleY
+                        cgCtx.addLine(to: CGPoint(x: px, y: py))
                     }
                     cgCtx.strokePath()
                 }
@@ -224,26 +397,36 @@ actor GenerativeObjectAdder {
         generatedCrop: UIImage,
         onto original: UIImage,
         cropRect: CGRect,
-        maskOverlay: UIImage
+        maskOverlay512: UIImage
     ) -> UIImage {
         let fullSize = original.size
         let cropSize = cropRect.size
+
+        let featheredMaskUI: UIImage = {
+            guard let maskCG = maskOverlay512.cgImage else { return maskOverlay512 }
+            let rawMaskCI = CIImage(cgImage: maskCG)
+            let extent = rawMaskCI.extent
+            let blurred = rawMaskCI
+                .clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 7.0])
+                .cropped(to: extent)
+            if let outCG = ciContext.createCGImage(blurred, from: extent) {
+                return UIImage(cgImage: outCG)
+            }
+            return maskOverlay512
+        }()
+
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = false
 
-        let feather = max(8.0, min(20.0, cropSize.width * 0.025))
-
-        let alphaMask = UIGraphicsImageRenderer(size: cropSize, format: format).image { context in
-            let cgCtx = context.cgContext
-            cgCtx.clear(CGRect(origin: .zero, size: cropSize))
-            cgCtx.setShadow(offset: .zero, blur: feather, color: UIColor.white.cgColor)
-            maskOverlay.draw(in: CGRect(origin: .zero, size: cropSize))
-        }
-
         let maskedGenerated = UIGraphicsImageRenderer(size: cropSize, format: format).image { _ in
-            alphaMask.draw(in: CGRect(origin: .zero, size: cropSize))
-            generatedCrop.draw(in: CGRect(origin: .zero, size: cropSize), blendMode: .sourceIn, alpha: 1.0)
+            featheredMaskUI.draw(in: CGRect(origin: .zero, size: cropSize))
+            generatedCrop.draw(
+                in: CGRect(origin: .zero, size: cropSize),
+                blendMode: .sourceIn,
+                alpha: 1.0
+            )
         }
 
         let opaqueFormat = UIGraphicsImageRendererFormat()
@@ -262,7 +445,9 @@ actor GenerativeObjectAdder {
             height: max(1, round(image.size.height * image.scale))
         )
         if image.imageOrientation == .up, image.scale == 1.0,
-           let cg = image.cgImage, cg.width == Int(pixelSize.width), cg.height == Int(pixelSize.height) {
+           let cg = image.cgImage,
+           cg.width == Int(pixelSize.width),
+           cg.height == Int(pixelSize.height) {
             return image
         }
         let format = UIGraphicsImageRendererFormat()
