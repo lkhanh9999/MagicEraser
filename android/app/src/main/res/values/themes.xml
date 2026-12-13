@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MagicEraser"
+        parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#111318</item>
+        <item name="android:navigationBarColor">#181B22</item>
+    </style>
+</resources>
